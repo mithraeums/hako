@@ -454,7 +454,7 @@ static int64_t window(const il_model *I, const int *in, const int *tg, int T, sc
 	return nll;
 }
 
-typedef struct { const il_model *I; const int *ids; const int64_t *at; int n, T, t0, step, err; int64_t sum; } il_job;
+typedef struct { const il_model *I; const int *ids; const int64_t *at; int n, T, t0, step, err; int64_t sum, *each; } il_job;
 
 static void il_work(void *arg) {
 	il_job *J = arg;
@@ -477,18 +477,23 @@ static void il_work(void *arg) {
 	for (int i = J->t0; !J->err && i < J->n; i += J->step) {
 		const int *in = J->ids + J->at[i];
 		for (int t = 0; t <= J->T; t++) if (in[t] < 0 || in[t] >= I->V) J->err = 1;
-		if (!J->err) J->sum += window(I, in, in + 1, J->T, &S);
+		if (J->err) break;
+		int64_t v = window(I, in, in + 1, J->T, &S);
+		J->sum += v;
+		if (J->each) J->each[i] = v;
 	}
 	for (int i = 0; i < na; i++) free(all[i]);
 }
 
-int il_nll(const il_model *I, const int *ids, const int64_t *at, int n, int T, int64_t *nll) {
+int il_nll(const il_model *I, const int *ids, const int64_t *at, int n, int T, int64_t *nll) { return il_nll_each(I, ids, at, n, T, nll, NULL); }
+
+int il_nll_each(const il_model *I, const int *ids, const int64_t *at, int n, int T, int64_t *nll, int64_t *each) {
 	if (!I || T < 1 || T > I->ctx || n < 0) return -1;
 	il_job jb[64];
 	int nt = hakm_nthreads();
 	if (nt > 64) nt = 64;
 	if (nt > n) nt = n;
-	for (int t = 0; t < nt; t++) jb[t] = (il_job){ I, ids, at, n, T, t, nt, 0, 0 };
+	for (int t = 0; t < nt; t++) jb[t] = (il_job){ I, ids, at, n, T, t, nt, 0, 0, each };
 	hakm_parallel(il_work, jb, sizeof *jb, nt);
 	int64_t s = 0;
 	for (int t = 0; t < nt; t++) { if (jb[t].err) return -1; s += jb[t].sum; }

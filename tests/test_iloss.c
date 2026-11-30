@@ -98,6 +98,19 @@ int main(void) {
 		free(pat);
 	}
 
+	printf("each window\n");
+	{	/* every window's own NLL: what one window alone scores, and they add up to the sum */
+		tr_model *m = tr_new(&dense, 1);
+		fill(m, 13);
+		il_model *I = il_new(m);
+		int64_t s = -1, each[NW], one = -1, tot = 0;
+		int ok = I && il_nll_each(I, ids, at, NW, T, &s, each) == 0;
+		for (int w = 0; ok && w < NW; w++) { ok = il_nll(I, ids, &at[w], 1, T, &one) == 0 && one == each[w]; tot += each[w]; }
+		ck(ok && tot == s && s == score(m, ids, at, NW, T), "il_nll_each: each window as it scores alone, summing to il_nll");
+		il_free(I);
+		tr_free(m);
+	}
+
 	printf("refused\n");
 	{
 		tr_model *m = tr_new(&dense, 1);

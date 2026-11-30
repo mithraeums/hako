@@ -2,6 +2,11 @@
 
 All notable changes to the hako engine (`hakm`).
 
+## [v0.0.9] - 2026-11-30
+
+### added
+- `il_nll_each`: the integer loss of each window as well as their sum, the same integers on every machine; Spelaeum's rule 3 asks whether a gain holds across the windows, not only on average
+
 ## [v0.0.8] - 2026-11-20
 
 v0.0.7 was tagged but never released: its linux builds failed `make test`. v0.0.8 is v0.0.7 plus the fix below; everything under v0.0.7 ships here.

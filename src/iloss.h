@@ -32,6 +32,9 @@ void      il_free(il_model *I);
  * threads; the sum is the same however they split it. 0, or -1 when out of
  * memory, T is past ctx, or a token is past the vocab. */
 int il_nll(const il_model *I, const int *ids, const int64_t *at, int n, int T, int64_t *nll);
+/* il_nll, and each window's own NLL into each[0..n-1] (each may be NULL): the sum is
+ * theirs, so a check can ask how much of a gain every window shares, not only its mean. */
+int il_nll_each(const il_model *I, const int *ids, const int64_t *at, int n, int T, int64_t *nll, int64_t *each);
 
 /* nll / tokens in nats per token, one multiply and one divide: the same double
  * everywhere for the same integers. */
