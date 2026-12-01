@@ -80,9 +80,11 @@ $(B):
 	@mkdir -p $(B)
 
 # Attention scores are indexed by position, not by a model dimension. Run under
-# ASan — that is what makes the bounds check real.
+# ASan — that is what makes the bounds check real. $(ARCH) and -ffast-math so
+# the kernels and vector exp are built as the release builds build them, and
+# batch attention is held to decode's bits under the same flags.
 $(B)/test_attn: tests/test_attn.c src/model.c src/loader.c src/quant.c src/nn.c $(wildcard src/*.h include/*.h) | $(B)
-	$(CC) $(TCFLAGS) -o $@ tests/test_attn.c src/loader.c src/quant.c src/nn.c -lm -lpthread
+	$(CC) $(TCFLAGS) $(ARCH) -ffast-math -o $@ tests/test_attn.c src/loader.c src/quant.c src/nn.c -lm -lpthread
 
 # the forward pass vs a plain reference on a tiny model with q_dim != d_model
 # and per-head q/k norm (the Qwen3 shape). ASan, like test_attn. $(ARCH) so
@@ -172,7 +174,28 @@ clean:
 # The NEON paths, compiled for arm64 with warnings as errors. x86 builds never see that
 # code, and v0.0.4's first tag failed on both ARM builders for a missing include.
 # Needs a clang that can target arm64 (Apple's can); elsewhere it says so and passes.
-arm-check:
+# arm-check: the NEON dots RUN on this host through a scalar model of the
+# intrinsics (tests/neon/arm_neon.h) and must print plain C's bits, then every
+# file compiles for arm64 with and without sdot (needs a compiler that can
+# target arm64; skipped otherwise)
+NEON_CC = $(CC) -O2 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Iinclude -Isrc -U__ARM_NEON -U__ARM_FEATURE_DOTPROD
+arm-check: | $(B)
+	@$(NEON_CC) -o $(B)/neon_plain tests/test_neon.c src/quant.c -lm && \
+	$(NEON_CC) -D__ARM_NEON -Itests/neon -o $(B)/neon_emu tests/test_neon.c src/quant.c -lm && \
+	$(NEON_CC) -D__ARM_NEON -D__ARM_FEATURE_DOTPROD -Itests/neon -o $(B)/neon_emu_dot tests/test_neon.c src/quant.c -lm && \
+	$(B)/neon_plain > $(B)/neon_plain.txt && $(B)/neon_emu > $(B)/neon_emu.txt && $(B)/neon_emu_dot > $(B)/neon_emu_dot.txt && \
+	cmp -s $(B)/neon_plain.txt $(B)/neon_emu.txt && cmp -s $(B)/neon_plain.txt $(B)/neon_emu_dot.txt || \
+		{ echo "arm-check: the NEON dots (modelled) differ from plain C"; exit 1; }; \
+	echo "arm-check: the NEON dots, run through the model, give plain C's bits (with and without sdot)"
+	@$(NEON_CC) -pthread $(SAN) -DHAKM_NEON_MODEL -D__ARM_NEON -Itests/neon -o $(B)/attn_neon tests/test_attn.c src/loader.c src/quant.c src/nn.c -lm -lpthread && \
+	$(B)/attn_neon > $(B)/attn_neon.txt || { cat $(B)/attn_neon.txt; echo "arm-check: test_attn fails on the arm64 path (modelled)"; exit 1; }; \
+	echo "arm-check: test_attn passes on the arm64 path (modelled): a batch gives decode's bits there too"
+	@if printf 'int x;' | $(CC) -mavx2 -mfma -mf16c -x c -c - -o /dev/null 2>/dev/null; then \
+	$(NEON_CC) -pthread -mavx2 -mfma -mf16c -o $(B)/xarch_x86 tests/test_xarch.c src/loader.c src/quant.c src/nn.c -lm -lpthread && \
+	$(NEON_CC) -pthread -DHAKM_NEON_MODEL -D__ARM_NEON -Itests/neon -o $(B)/xarch_neon tests/test_xarch.c src/loader.c src/quant.c src/nn.c -lm -lpthread && \
+	$(B)/xarch_x86 > $(B)/xarch_x86.txt && $(B)/xarch_neon > $(B)/xarch_neon.txt && cmp -s $(B)/xarch_x86.txt $(B)/xarch_neon.txt || \
+		{ echo "arm-check: attention differs between x86 and arm64 (modelled)"; exit 1; }; \
+	echo "arm-check: attention, softmax and SwiGLU give the same bits on x86 and arm64 (modelled)"; fi
 	@if ! printf 'int x;' | $(CC) -target arm64-apple-macos11 -x c -c - -o /dev/null 2>/dev/null; then \
 		echo "arm-check: this compiler cannot target arm64, skipped"; exit 0; fi; \
 	for m in armv8-a armv8.2-a+dotprod; do for f in src/*.c cli/*.c tests/*.c; do \

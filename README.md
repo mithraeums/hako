@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.6-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.6"/></a>
+  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.9-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.9"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/deps-libc%20%2B%20libm%20%2B%20pthread-ece7da?style=flat-square&labelColor=14130f" alt="deps"/>
   <img src="https://img.shields.io/badge/runtime-no%20llama.cpp%20%C2%B7%20no%20ollama-ece7da?style=flat-square&labelColor=14130f" alt="no llama.cpp / no ollama"/>
@@ -43,9 +43,9 @@
 
 <table>
   <tr>
-    <td width="33%" valign="top"><b>From scratch.</b><br/><sub>Own GGUF and safetensors → MLF2 loader, own quantizer, own Q4_K/Q6_K + int8 kernels, own byte-level BPE, own forward pass (qwen2, qwen3, llama), own trainer. No ggml, no llama.cpp, no torch.</sub></td>
+    <td width="33%" valign="top"><b>From scratch.</b><br/><sub>Own safetensors and GGUF → MLF2 converters, own quantizer, own Q4_K/Q6_K/Q8_0 kernels (AVX2, NEON, plain C), own byte-level BPE, own forward pass (qwen2, qwen3, llama, experts), own trainer. No ggml, no llama.cpp, no torch.</sub></td>
     <td width="33%" valign="top"><b>Three deps.</b><br/><sub>libc + libm + pthread. That is the whole stack. <code>make</code> builds <code>./hakm</code> on Linux / macOS / FreeBSD.</sub></td>
-    <td width="33%" valign="top"><b>Resident + fast.</b><br/><sub><code>--serve</code> keeps the model warm and reuses the KV prefix across turns. Batched prefill, FMA q4k, a Q6_K int8 path, threaded attention, f16 KV: <code>~8 tok/s</code> decode on a CPU-only i3.</sub></td>
+    <td width="33%" valign="top"><b>Resident + fast.</b><br/><sub><code>--serve</code> keeps the model warm and reuses the KV prefix across turns. Faster than llama.cpp on the same CPU and file, prompts and writing; the 3B writes <code>12.6 tok/s</code> on a 4-core i3.</sub></td>
   </tr>
 </table>
 
@@ -62,17 +62,19 @@ resident and reuses the KV cache), and [hako-edit](https://github.com/mithraeums
 - **No ggml, no llama.cpp, no torch, no ollama.** The loader, the k-quant +
   int8 kernels, the BPE tokenizer, and the forward pass (qwen2, qwen3, llama) are all
   hand-written C11. libc + libm + pthread is the entire runtime.
-- **Own container format: MLF2.** `tools/gguf2mlf.py` converts a Qwen2.5-Coder
-  GGUF to a native MLF2 file once (pure stdlib): k-quant blocks copied verbatim,
-  tokenizer embedded, arch params in a fixed 128-byte header. The runtime mmaps
-  it; RSS is just activations + KV cache.
+- **Own container format: MLF2.** `tools/hf2mlf.py` turns a Hugging Face folder
+  (safetensors) into a native MLF2 file once, and `tools/gguf2mlf.py` does the same
+  for a GGUF (both pure stdlib): tensors at the type they hold, tokenizer embedded,
+  arch params in a fixed 128-byte header. `hakm quantize` makes it small. The
+  runtime mmaps it; RSS is just activations + KV cache.
 - **Runs the real weights.** Qwen2.5-Coder **3B** (`hako-sho`) and **7B**
-  (`hako-koi`) generate end to end: greedy + sampling, ChatML, multi-turn,
-  tool-call dialect. Quant output is **bit-exact** vs an independent Python
-  reimpl.
-- **CPU-only, and honest about it.** This is correctness-first; the goal is
-  owning the stack on old hardware, not beating tuned GPU runtimes. Speed wins
-  come from int8 fast paths and KV reuse, measured on a 4-core i3-8100.
+  (`hako-koi`) and the Qwen3 models generate end to end: greedy + sampling,
+  ChatML, multi-turn, tool-call dialect. Dequantization is **bit-exact** vs an
+  independent Python reimpl.
+- **CPU first, measured.** The goal is owning the stack on the hardware people
+  already have. On a 4-core i3-8100 it reads prompts and writes faster than
+  llama.cpp on the same file. arm64 runs the same kernels in NEON and gives x86's
+  bits. A GPU path (OpenCL, `make GPU=1`) is opt-in.
 
 <p align="center"><sub><b>—— II ——</b></sub></p>
 
@@ -88,7 +90,8 @@ make test                       # the ASan gates (no weights needed)
 
 > Deps: libc + libm + pthread. No third-party libraries. Built `-march=native` by
 > default; pass `ARCH=""` for a portable generic build, or `ARCH="-arch arm64 -arch x86_64"`
-> for a macOS universal binary.
+> for a macOS universal binary. `make GPU=1` adds the OpenCL path, loaded at run time;
+> without a GPU it runs on the CPU.
 
 ### Get a model
 
@@ -122,9 +125,6 @@ caffeinate -i hakm-train --data wiki.train.raw --out tiny.mlf2 --at 01:00 --thre
 | [`hako-sho`](https://huggingface.co/mithraeum/hako-sho) | mini · 3B | Qwen2.5-Coder-3B-Instruct | ⚠️ Qwen-research (non-commercial) |
 | [`hako-koi`](https://huggingface.co/mithraeum/hako-koi) | mid · 7B | Qwen2.5-Coder-7B-Instruct | Apache-2.0 |
 
-Future tiers (14B/32B fine-tune, 50B+ max) are queued. Stock wraps carry no
-version; the first real fine-tune of a tier earns `v0.0.1`.
-
 ### Run
 
 ```sh
@@ -146,20 +146,28 @@ Flags: `-n` new-tokens · `-t` temp (0 = greedy) · `-p` top_p · `-k` top_k ·
 
 ## How it works
 
-1. **Offline conversion**: `tools/gguf2mlf.py` reads a GGUF and emits an
-   **MLF2** file: the native container. Quant blocks are copied verbatim (ggml's
-   k-quant layout preserved), tokenizer (vocab + merges) embedded, arch params in
-   a fixed 128-byte header. Pure stdlib, no torch / llama.cpp dependency.
+1. **Offline conversion**: `tools/hf2mlf.py` reads a Hugging Face folder
+   (safetensors) and `tools/gguf2mlf.py` a GGUF, and each emits an **MLF2** file:
+   the native container. Tensors keep the type they hold (bf16 runs as is, quant
+   blocks keep the k-quant layout), tokenizer (vocab + merges) embedded, arch
+   params and feature flags in a fixed 128-byte header. Pure stdlib, no torch /
+   llama.cpp dependency. `hakm quantize` takes it to q4_k, q6_k or q8_0.
 
 2. **Runtime** (C11, libc + libm + pthread):
    - `loader.c`: mmap the MLF2, resolve tensors by name. RSS = activations + KV.
-   - `quant.c`: Q4_K / Q6_K dequant + **int8 fast-path dot** (quantize the
-     activation to int8 once, dot straight against the k-quant weights; weights
-     stay exact). Bit-exact vs `tests/q_ref.py`. AVX2-FMA + scalar paths.
-   - `nn.c`: rmsnorm, softmax, SiLU, **NeoX rope**, int8 matmul, and a generic
-     `hakm_parallel` worker pool (matmul rows + attention heads share it).
-   - `model.c`: Qwen2 forward: **GQA**, QKV bias, KV cache (f16 when `__F16C__`),
-     batched prefill, threaded attention, lm_head (tied on 3B, `output.weight` on 7B+).
+   - `quant.c`: Q4_K / Q6_K / Q8_0 dequant + **int8 dots** (quantize the
+     activation to int8 once, dot straight against the weights; weights stay
+     exact). Batches pack eight rows so each register lane is one row, made once a
+     matmul from the mapped file, never a second copy of the model. AVX2-FMA, NEON
+     (with and without sdot) and plain C, the NEON dots giving plain C's bits.
+   - `nn.c`: rmsnorm, softmax and SwiGLU on a vector exp, **NeoX rope**, matmul,
+     and a generic `hakm_parallel` worker pool that spins briefly before it sleeps.
+   - `model.c`: one forward pass for every file (features come from the file, not
+     the arch name): **GQA**, q/k norm, QKV bias, routed experts, an f16 KV cache
+     kept head by head, lm_head (tied on 3B, `output.weight` on 7B+). Attention
+     reads each key and value once for every query head that shares it, written
+     once over eight-float vectors (one AVX2 register, two NEON), and a prompt
+     read in one batch gives the logits of one read token by token, to the bit.
    - `bpe.c`: Qwen2 byte-level BPE (GPT2 byte map + rank-greedy merges).
    - `cli/main.c`: the `hakm` CLI: one-shot, `--raw`, chat REPL, `--chat-stdin`,
      and the resident `--serve` loop.
@@ -174,20 +182,22 @@ Flags: `-n` new-tokens · `-t` temp (0 = greedy) · `-p` top_p · `-k` top_k ·
 
 ## Validated
 
-Runs the real **Qwen2.5-Coder 3B and 7B** weights end to end (greedy + sampling,
-ChatML, multi-turn REPL, `--serve`):
+Runs the real **Qwen2.5-Coder 3B and 7B** and **Qwen3** weights end to end
+(greedy + sampling, ChatML, multi-turn REPL, `--serve`):
 
 - **3B** (`hako-sho`): qwen2 · 36 layers · d_model 2048 · 16/2 heads (GQA) · ffn
   11008 · vocab 151936 · tied embeddings.
 - **7B** (`hako-koi`): qwen2 · 28 layers · d_model 3584 · 28/4 heads (GQA) · ffn
   18944 · vocab 152064 · **untied** (`output.weight`).
 
-Quant correctness gate: C output **bit-exact** vs `tests/q_ref.py` (Q4_K + Q6_K,
-maxdiff 0.0). Strict-FP build is batch-vs-single bit-identical. ASan + UBSan clean
-on chat + serve paths.
+Quant correctness gate: dequantization **bit-exact** vs `tests/q_ref.py` (Q4_K +
+Q6_K, maxdiff 0.0); the one-row dots held to the dequantized rows in double (worst 8e-8, relative), and
+Qwen3 0.6B q4_k_m's perplexity 0.04% from a pass in doubles. Batch attention gives
+decode's bits under the release flags. ASan + UBSan clean on chat + serve paths.
 
 ```sh
-make test                          # attention bounds, KV cache, Q8_0, damaged model files (ASan)
+make test                          # attention batch vs decode to the bit, a reference forward pass, the trainer's gradients, quantizer, KV cache, damaged model files (ASan)
+make arm-check                     # the NEON code run here through a C model of each intrinsic: plain C's bits, x86's bits
 make test_quant                    # build/test_quant: dequant a real tensor for tests/q_ref.py
 make test_kdot                     # build/test_kdot: fused Q4_K dot vs scalar, on real weights
 ```
@@ -196,49 +206,50 @@ make test_kdot                     # build/test_kdot: fused Q4_K dot vs scalar, 
 
 ## Speed
 
-CPU-only, measured on a 4-core **i3-8100** (the staging box itself):
+CPU-only, warm, on a 4-core **i3-8100**, against llama.cpp on the same file and
+machine:
 
-- **Decode ~8 tok/s, flat with depth** (was 2.35 → **~3.4×**), via the Q6_K int8
-  dot path, threaded attention, and an f16 KV cache that stops decode sagging as
-  context grows.
-- **Batched prefill ~4.7×**: `matmul_batch` streams each weight row from RAM
-  once per batch (hot in L1 for the other B−1 dots); the FMA q4k kernel keeps
-  8-lane int32 partials vectorized with one hsum per row.
-- **Prefill ~1.3× on top of that** (compute-bound once weight streaming is
-  amortized): the q4k min term (`dmin·m·Σx`) is activation-only, so `scale·Σx`
-  is folded once per activation and reused across every weight row, freeing half
-  the per-group port-0 MACs. Greedy output stays bit-identical.
-- **Warm agent turns ~3–5s** (were 5+ minutes): `--serve` keeps the model
+| model | read 512 | read 2,048 | write | write, 2,048 deep |
+|---|---|---|---|---|
+| Qwen3 0.6B q8_0 | **236** tok/s (llama.cpp 213) | **198** (174) | **36 to 37** (36) | **28** (14.1) |
+| Qwen3 0.6B q4_k_m | **502** (369) | **345** (264) | **58** (56) | |
+| `hako-sho` 3B | | 2,048 tokens in **27 s** | **12.6** | **11.5** |
+
+- **Prompts**: q4_k, q6_k and q8_0 batches pack eight rows to a register, one
+  pass over the weights takes as many activations as fit a core's L2, and q, k, v
+  (and gate, up, SwiGLU) go in one pass over the threads.
+- **Writing**: deep in a context both models run near what the memory can feed
+  for the weights and the KV cache. Attention reads each key and value once for
+  every head that shares it, from a cache kept head by head.
+- **Warm agent turns ~3 to 5 s** (were 5+ minutes): `--serve` keeps the model
   resident and reuses the KV prefix, so only the new tail prefills.
-- **7B (`hako-koi`) is viable on 8GB**: ~4 tok/s decode, RSS ~4.4GB.
+- **7B (`hako-koi`) runs on an 8 GB machine**: ~4 tok/s writing, RSS ~4.4 GB.
 
-Honest framing: the int8 paths keep weights exact (greedy output is
-bit-identical to the float path), and the `tok/s` print **splits prefill from
-decode** rather than blending them. Decode is near the box's bandwidth/compute
-floor, and more threads do not move it.
+Honest framing: the `tok/s` print **splits prefill from decode** rather than
+blending them, and every number above is warm, same file, same machine.
 
 <p align="center"><sub><b>—— VI ——</b></sub></p>
 
 ## Change Log
 
-### Latest: engine v0.0.6
+### Latest: engine v0.0.9
 
-- **A model of our own, end to end**: `hakm-train` (`make train`) trains a
-  byte-level BPE and the engine's own shape from scratch on the CPU, in C, and
-  writes an MLF2 file hakm runs and quantizes as is. 4.5M params on wikitext-2:
-  val ppl **171 → 60** in 13 min on the i3. Every gradient is checked against a
-  finite difference in `make test`.
-- **Own quantizer and a number to judge it by**: `hakm quantize` to q4_k /
-  q6_k / q8_0 / f16 / bf16, and `--ppl` (plus bits per byte). Qwen3-0.6B on
-  wikitext-2: bf16 21.16, q8_0 21.20, q4_k 22.72.
-- **Hugging Face straight in**: `tools/hf2mlf.py` reads safetensors (bf16
-  runs as is), byte-identical to the GGUF route. No GGUF in between.
-- **Qwen3 runs**: per-head q/k norm and attention width apart from `d_model`;
-  model features come from the file, not the arch name.
-- **x86 release builds ~3x faster**: a `x86-64-v3` build with the AVX2/FMA
-  paths, picked by `install.sh` (and an `x86_64h` slice on macOS).
-- **`tools/mkcorpus.py`**: a training corpus from permissive sources only,
-  with a manifest of every source and its license.
+- **Faster than llama.cpp on the CPU**, short prompts and long: Qwen3 0.6B q8_0
+  reads 2,048 tokens at 198 tok/s (llama.cpp 174; this engine was 35) and writes
+  28 tok/s deep in that context (14.1). `hako-sho` reads 2,048 tokens in 27 s
+  (was 160 s) and writes 12.6 tok/s (was 10.4).
+- **Attention reads each key and value once** for every head that shares it,
+  prompts and written tokens alike, and a batch still gives decode's logits to
+  the bit.
+- **q4_k and q6_k nearer exact arithmetic**: each 32-weight block summed on its
+  own; Qwen3 0.6B q4_k_m's perplexity is 0.04% from a pass in doubles (was 0.3%).
+- **arm64 runs the fast paths**: grouped attention, NEON half converts, the vector
+  exp and NEON q6_k (was plain C), all giving x86's bits. `make arm-check` runs
+  the NEON code on an x86 machine through a C model of each intrinsic.
+- From v0.0.7 and v0.0.8: **routed experts** in the engine, trainer and
+  quantizer; **the GPU, opt-in** (`make GPU=1`, OpenCL, for inference and
+  training); **`iloss`**, a trainer model's loss in integers, the same to the bit
+  on every machine.
 
 Earlier versions, and the full detail: [CHANGELOG.md](CHANGELOG.md).
 
@@ -248,6 +259,8 @@ Earlier versions, and the full detail: [CHANGELOG.md](CHANGELOG.md).
 
 - **Windows:** the loader uses POSIX `mmap`, which MinGW lacks. Linux (glibc and musl, 64- and
   32-bit), macOS and FreeBSD build today.
+- **arm64 speed is unmeasured:** the NEON paths are held to x86's bits and pass
+  `make test` on real arm64, but are not timed on arm64 hardware.
 - **Tokenizer pretokenizer is simplified** (whitespace-delimited; merges, symbols and special
   tokens are correct), so digit and punctuation runs can split differently from the reference.
 
@@ -259,8 +272,9 @@ Earlier versions, and the full detail: [CHANGELOG.md](CHANGELOG.md).
 src/loader.c       mmap MLF2, resolve tensors, refuse damaged files
 src/quant.c        Q4_K / Q6_K / Q8_0 dequant + int8 fast dot (bit-exact)
 src/quantize.c     float → f16 / bf16 / Q8_0 / Q4_K / Q6_K, and `hakm quantize`
-src/nn.c           rmsnorm, softmax, SiLU, rope, matmul, worker pool
-src/model.c        the forward pass (qwen2 / qwen3 / llama / hako): GQA, KV cache, batched prefill, threaded attn
+src/nn.c           rmsnorm, softmax, SiLU, rope, matmul, vector exp, worker pool
+src/model.c        the forward pass (qwen2 / qwen3 / llama / hako, experts): GQA, KV cache, batched prefill, grouped attn
+src/gpu.c          the opt-in OpenCL matmuls and training kernels (make GPU=1)
 src/bpe.c          byte-level BPE (encode + decode)
 src/sample.c       temp / top-k / top-p / greedy, repetition penalty
 src/kvcache.c      the system-prompt KV prefix on disk, with eviction
@@ -273,7 +287,7 @@ cli/train.c        hakm-train, the training loop (make train)
 include/mlf2.h     the native container format
 tools/gguf2mlf.py  offline GGUF → MLF2 converter (pure stdlib)
 tools/hf2mlf.py    offline safetensors → MLF2 converter (pure stdlib)
-tests/             make test (ASan) + the real-weights checks and q_ref.py
+tests/             make test (ASan), make arm-check (tests/neon), the real-weights checks and q_ref.py
 install.sh         the installer behind mithraeums.github.io/hakm.sh
 ```
 

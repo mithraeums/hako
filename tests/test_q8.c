@@ -167,6 +167,36 @@ int main(void) {
 			fails += bad + (4 - same);
 			free(pk);
 		}
+		/* 7. the one-row decode dots, q4k_vec_dot and q6k_vec_dot, against the
+		      same reference: every scale and min pattern (random scale bytes),
+		      every row and activation */
+		for (int kind = 0; kind < 2; kind++) {
+			const unsigned char *rows = kind ? w6 : w4;
+			size_t rb = kind ? rb6 : rb4;
+			int bad = 0;
+			double worst = 0;
+			for (int r = 0; r < 8; r++) {
+				if (kind) dequant_q6_K(rows + (size_t)r * rb, wd, n); else dequant_q4_K(rows + (size_t)r * rb, wd, n);
+				for (int a = 0; a < 4; a++) {
+					const int8_t *x = aq + (size_t)a * n;
+					const float *xs = as + (size_t)a * nsb;
+					float got = kind ? q6k_vec_dot(rows + (size_t)r * rb, n, x, xs)
+					                 : q4k_vec_dot(rows + (size_t)r * rb, n, x, xs, aa + (size_t)a * nsb);
+					double ref = 0, mag = 0;
+					for (int J = 0; J < nsb; J++) {
+						double sj = 0;
+						for (int l = 0; l < 32; l++) sj += (double)wd[J * 32 + l] * x[J * 32 + l];
+						ref += sj * xs[J];
+						mag += fabs(sj * xs[J]);
+					}
+					double e = fabs(got - ref) / (mag + 1e-9);
+					if (e > worst) worst = e;
+					bad += e > 1e-5;
+				}
+			}
+			printf("  %s q%dk_vec_dot matches the dequantized rows (worst %.1e of the terms' size)\n", bad ? "FAIL" : "ok  ", kind ? 6 : 4, worst);
+			fails += bad;
+		}
 		free(w4); free(w6); free(aq); free(as); free(aa); free(xa); free(wd);
 	}
 

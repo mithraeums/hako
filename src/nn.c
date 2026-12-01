@@ -60,6 +60,25 @@ static inline __m256 exp8(__m256 x) {
 static inline __m256i lanes_below(int k) {
 	return _mm256_cmpgt_epi32(_mm256_set1_epi32(k), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
 }
+#elif defined(__aarch64__) || defined(HAKM_NEON_MODEL)
+/* the same e^x on four lanes, op for op (fused where x86 fuses, ties to even
+   where it rounds), so a lane comes out with x86's bits */
+#include <arm_neon.h>
+#define NN_VEXP_NEON 1
+static inline float32x4_t exp4(float32x4_t x) {
+	x = vminq_f32(vmaxq_f32(x, vdupq_n_f32(-87.0f)), vdupq_n_f32(88.0f));
+	float32x4_t n = vrndnq_f32(vmulq_f32(x, vdupq_n_f32(1.44269504088896341f)));
+	float32x4_t r = vfmsq_f32(x, n, vdupq_n_f32(0.693359375f));
+	r = vfmsq_f32(r, n, vdupq_n_f32(-2.12194440e-4f));
+	float32x4_t p = vdupq_n_f32(1.9875691500e-4f);
+	p = vfmaq_f32(vdupq_n_f32(1.3981999507e-3f), p, r);
+	p = vfmaq_f32(vdupq_n_f32(8.3334519073e-3f), p, r);
+	p = vfmaq_f32(vdupq_n_f32(4.1665795894e-2f), p, r);
+	p = vfmaq_f32(vdupq_n_f32(1.6666665459e-1f), p, r);
+	p = vfmaq_f32(vdupq_n_f32(5.0000001201e-1f), p, r);
+	p = vfmaq_f32(vaddq_f32(r, vdupq_n_f32(1.0f)), p, vmulq_f32(r, r));
+	return vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(p), vshlq_n_s32(vcvtq_s32_f32(n), 23)));
+}
 #endif
 
 void softmax_fast(float *x, int n) {
@@ -94,6 +113,41 @@ void softmax_fast(float *x, int n) {
 	const __m256 inv = _mm256_set1_ps(1.0f / _mm_cvtss_f32(h));
 	for (i = 0; i < n8; i += 8) _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), inv));
 	if (n8 < n) _mm256_maskstore_ps(x + n8, mk, _mm256_mul_ps(_mm256_maskload_ps(x + n8, mk), inv));
+#elif defined(NN_VEXP_NEON)
+	/* x86's eight lanes as two registers: the same sums in the same order */
+	int n8 = n & ~7, i, k = n - n8;
+	float mx = x[0];
+	if (n8) {
+		float32x4_t m0 = vld1q_f32(x), m1 = vld1q_f32(x + 4);
+		for (i = 8; i < n8; i += 8) { m0 = vmaxq_f32(m0, vld1q_f32(x + i)); m1 = vmaxq_f32(m1, vld1q_f32(x + i + 4)); }
+		mx = vmaxvq_f32(vmaxq_f32(m0, m1));
+	}
+	for (i = n8; i < n; i++) if (x[i] > mx) mx = x[i];
+	const float32x4_t vm = vdupq_n_f32(mx);
+	float32x4_t lo = vdupq_n_f32(0.0f), hi = lo;
+	for (i = 0; i < n8; i += 8) {
+		float32x4_t e0 = exp4(vsubq_f32(vld1q_f32(x + i), vm)), e1 = exp4(vsubq_f32(vld1q_f32(x + i + 4), vm));
+		vst1q_f32(x + i, e0); vst1q_f32(x + i + 4, e1);
+		lo = vaddq_f32(lo, e0); hi = vaddq_f32(hi, e1);
+	}
+	float t[8] = { 0 };
+	if (k) {   /* the tail through the same exp, the lanes past it zero */
+		memcpy(t, x + n8, (size_t)k * sizeof(float));
+		vst1q_f32(t, exp4(vsubq_f32(vld1q_f32(t), vm)));
+		vst1q_f32(t + 4, exp4(vsubq_f32(vld1q_f32(t + 4), vm)));
+		for (int j = k; j < 8; j++) t[j] = 0.0f;
+		lo = vaddq_f32(lo, vld1q_f32(t)); hi = vaddq_f32(hi, vld1q_f32(t + 4));
+	}
+	/* (h0 + h2) + (h1 + h3) of h = lo + hi, x86's movehl and shuffle */
+	float32x4_t h = vaddq_f32(lo, hi);
+	h = vaddq_f32(h, vextq_f32(h, h, 2));
+	const float32x4_t inv = vdupq_n_f32(1.0f / vgetq_lane_f32(vpaddq_f32(h, h), 0));
+	for (i = 0; i < n8; i += 4) vst1q_f32(x + i, vmulq_f32(vld1q_f32(x + i), inv));
+	if (k) {
+		vst1q_f32(t, vmulq_f32(vld1q_f32(t), inv));
+		vst1q_f32(t + 4, vmulq_f32(vld1q_f32(t + 4), inv));
+		memcpy(x + n8, t, (size_t)k * sizeof(float));
+	}
 #else
 	softmax(x, n);
 #endif
@@ -113,6 +167,21 @@ void silu_mul(float *g, const float *u, int n) {
 		__m256 x = _mm256_maskload_ps(g + i, mk);
 		__m256 s = _mm256_div_ps(x, _mm256_add_ps(one, exp8(_mm256_xor_ps(x, neg))));
 		_mm256_maskstore_ps(g + i, mk, _mm256_mul_ps(s, _mm256_maskload_ps(u + i, mk)));
+	}
+#elif defined(NN_VEXP_NEON)
+	const float32x4_t one = vdupq_n_f32(1.0f);
+	int i = 0;
+	for (; i + 4 <= n; i += 4) {
+		float32x4_t x = vld1q_f32(g + i);
+		vst1q_f32(g + i, vmulq_f32(vdivq_f32(x, vaddq_f32(one, exp4(vnegq_f32(x)))), vld1q_f32(u + i)));
+	}
+	if (i < n) {   /* the tail through the same exp */
+		float t[4] = { 0 }, w[4] = { 0 };
+		memcpy(t, g + i, (size_t)(n - i) * sizeof(float));
+		memcpy(w, u + i, (size_t)(n - i) * sizeof(float));
+		float32x4_t x = vld1q_f32(t);
+		vst1q_f32(t, vmulq_f32(vdivq_f32(x, vaddq_f32(one, exp4(vnegq_f32(x)))), vld1q_f32(w)));
+		memcpy(g + i, t, (size_t)(n - i) * sizeof(float));
 	}
 #else
 	for (int i = 0; i < n; i++) g[i] = silu_f(g[i]) * u[i];
@@ -316,7 +385,7 @@ typedef struct {
 	void   *jobs;            /* job array base; jb[1..njobs] go to workers */
 	size_t  jsize;           /* size of one job element */
 	int     njobs;           /* number of worker jobs this batch (excludes jb[0]) */
-	uint64_t gen;            /* batch generation, atomic; workers start when it changes */
+	_Alignas(8) uint64_t gen; /* batch generation, atomic; workers start when it changes (8-aligned: i386 lays a uint64_t on 4) */
 	int     remaining;       /* workers yet to finish this batch, atomic */
 	int     nw;              /* workers spawned */
 	int     sleepers;        /* workers asleep on go (under lock) */

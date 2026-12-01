@@ -25,6 +25,21 @@
 #include <immintrin.h>
 #endif
 
+#if defined(__ARM_NEON)
+/* acc + the dot of 16 int8 pairs, four products a lane: sdot where the core
+   has it, else one product per 16-bit lane widened to 32 bits right away
+   (stacking four, up to 4 x 16384, in one int16 lane overflowed on large
+   weights). Lane sums differ between the two, their total does not */
+static inline int32x4_t neon_dot16(int32x4_t acc, int8x16_t a, int8x16_t b) {
+#if defined(HAKM_NEON_DOTPROD)
+	return vdotq_s32(acc, a, b);
+#else
+	acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(a), vget_low_s8(b)));
+	return vpadalq_s16(acc, vmull_s8(vget_high_s8(a), vget_high_s8(b)));
+#endif
+}
+#endif
+
 #if defined(HAKM_AVX2) && !defined(__FMA__)
 /* horizontal sum of 8 int32 lanes (pre-FMA fallback path only — the FMA
  * q4k path keeps lane sums vectorized and hsums floats once per row). */
@@ -177,38 +192,81 @@ void quantize_row_q8_32(const float *x, int n, int8_t *xq, float *xs, float *axs
  * activation-only, so scale·Σ(xq) arrives precomputed as `axs` (per 32-block,
  * reused across every weight row/thread) — the kernel just accumulates m·axs,
  * skipping the second per-row Σx reduction. */
+#if defined(HAKM_AVX2) && defined(__FMA__)
+/* the 12 scale bytes of a Q4_K block as its 8 scales (bytes 0..7) and 8 mins
+   (bytes 8..15), get_scale_min_k4 for all eight at once */
+static inline __m128i q4k_scales16(const uint8_t *s12) {
+	uint32_t u[3];
+	memcpy(u, s12, 12);
+	const uint32_t k1 = 0x3f3f3f3f, k2 = 0x0f0f0f0f, k3 = 0x03030303;
+	return _mm_set_epi32((int)(((u[2] >> 4) & k2) | (((u[1] >> 6) & k3) << 4)),
+	                     (int)(u[1] & k1),
+	                     (int)((u[2] & k2) | (((u[0] >> 6) & k3) << 4)),
+	                     (int)(u[0] & k1));
+}
+#endif
+
 float q4k_vec_dot(const void *w_row, int n_in, const int8_t *xq,
                   const float *xs, const float *axs) {
 	const block_q4_K *b = (const block_q4_K *)w_row;
 	int nb = n_in / QK_K;
+#if defined(HAKM_AVX2) && defined(__FMA__)
+	/* a block's eight xs·d·s come from one vector multiply (the scales
+	   unpacked together, not one get_scale_min_k4 and scalar product each),
+	   its eight dmin·m·axs from one FMA, and the sub-blocks feed four
+	   accumulators, so no FMA waits on the one before it. int32 -> float is
+	   exact (lane sums <= 4·15·127 = 7620) */
+	const __m256i lom = _mm256_set1_epi8(0x0F), ones = _mm256_set1_epi16(1);
+	__m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0, fmin = a0;
+	for (int i = 0; i < nb; i++) {
+		__m128i sm = q4k_scales16(b[i].scales);
+		__m256 sv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(sm));
+		__m256 mv = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(sm, 8)));
+		__m256 d  = _mm256_set1_ps(f16_to_f32(b[i].d)), dm = _mm256_set1_ps(f16_to_f32(b[i].dmin));
+		__m256 w  = _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(xs + 8 * i), d), sv);
+		fmin = _mm256_fmadd_ps(_mm256_mul_ps(dm, mv), _mm256_loadu_ps(axs + 8 * i), fmin);
+		const uint8_t *q = b[i].qs;
+		const int8_t *x = xq + (size_t)i * QK_K;
+		for (int k = 0; k < 4; k += 2) {
+			__m256i q0 = _mm256_loadu_si256((const __m256i *)(q + 32 * k));
+			__m256i q1 = _mm256_loadu_si256((const __m256i *)(q + 32 * k + 32));
+			__m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(q0, lom),
+			                 _mm256_loadu_si256((const __m256i *)(x + 64 * k))), ones);
+			__m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(q0, 4), lom),
+			                 _mm256_loadu_si256((const __m256i *)(x + 64 * k + 32))), ones);
+			__m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(q1, lom),
+			                 _mm256_loadu_si256((const __m256i *)(x + 64 * k + 64))), ones);
+			__m256i p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(q1, 4), lom),
+			                 _mm256_loadu_si256((const __m256i *)(x + 64 * k + 96))), ones);
+			a0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_permutevar8x32_ps(w, _mm256_set1_epi32(2 * k)), a0);
+			a1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_permutevar8x32_ps(w, _mm256_set1_epi32(2 * k + 1)), a1);
+			a2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p2), _mm256_permutevar8x32_ps(w, _mm256_set1_epi32(2 * k + 2)), a2);
+			a3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p3), _mm256_permutevar8x32_ps(w, _mm256_set1_epi32(2 * k + 3)), a3);
+		}
+	}
+	__m256 v = _mm256_sub_ps(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)), fmin);
+	__m128 lo = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+	lo = _mm_hadd_ps(lo, lo);
+	lo = _mm_hadd_ps(lo, lo);
+	return _mm_cvtss_f32(lo);
+#else
 	float acc = 0.0f;
 	int sb = 0;                       /* global 32-block index → xs[]/axs[] */
-#if defined(HAKM_AVX2) && defined(__FMA__)
-	__m256 facc = _mm256_setzero_ps();   /* +term: Σ d·s·(q·x), 8 lanes */
-	__m256 fmin = _mm256_setzero_ps();   /* -term: Σ dmin·m·(scale·Σx), 8 lanes */
-#endif
-
 	for (int i = 0; i < nb; i++) {
 		const float d    = f16_to_f32(b[i].d);
 		const float dmin = f16_to_f32(b[i].dmin);
 		const uint8_t *q  = b[i].qs;
 		const uint8_t *sc = b[i].scales;
 		const int8_t  *xb = xq + (size_t)i * QK_K;
-#if defined(HAKM_AVX2) && defined(__FMA__)
-		float minf[8];                /* per-superblock m·axs, folded once below */
-#endif
-
 		int is = 0;
 		for (int g = 0; g < QK_K; g += 64) {
 			uint8_t s, m;
-#if !(defined(HAKM_AVX2) && defined(__FMA__))
 			int iqxA, iqxB;
-#endif
-
-#ifdef HAKM_NEON_DOTPROD
-			/* 64 weights (32 bytes) × 64 int8 activations via hardware sdot.
+#if defined(__ARM_NEON)
+			/* 64 weights (32 bytes) × 64 int8 activations, 16 pairs a step.
 			   Low nibbles → sub-block A (xb[g..g+31]); high → B (xb[g+32..g+63]).
-			   Min term rides the precomputed axs in the scalar fold — no ones-dot. */
+			   Min term rides the precomputed axs in the scalar fold — no ones-dot.
+			   The integer sums are the scalar loop's, so the result is too. */
 			const uint8x16_t q0 = vld1q_u8(q);
 			const uint8x16_t q1 = vld1q_u8(q + 16);
 			const uint8x16_t lo = vdupq_n_u8(0x0F);
@@ -221,45 +279,8 @@ float q4k_vec_dot(const void *w_row, int n_in, const int8_t *xq,
 			const int8x16_t xB0 = vld1q_s8(xb + g + 32);
 			const int8x16_t xB1 = vld1q_s8(xb + g + 48);
 
-			int32x4_t aq = vdupq_n_s32(0), bq = vdupq_n_s32(0);
-			aq = vdotq_s32(aq, loA0, xA0); aq = vdotq_s32(aq, loA1, xA1);
-			bq = vdotq_s32(bq, hiB0, xB0); bq = vdotq_s32(bq, hiB1, xB1);
-			iqxA = vaddvq_s32(aq); iqxB = vaddvq_s32(bq);
-#elif defined(HAKM_AVX2) && defined(__FMA__)
-			/* FMA path: keep the 8-lane int32 partial sums as VECTORS and fold
-			   the per-subblock scale in float lanes — ONE horizontal sum per ROW.
-			   The +term (d·s·Σq·x) needs the per-row integer MAC; the -term
-			   (dmin·m·scale·Σx) is activation-only (axs) so only m·axs is
-			   computed per subblock (one scalar mul), then the whole superblock's
-			   8 are folded into fmin with a single vector fnmadd — no per-row Σx
-			   maddubs (frees half the port-0 MACs) and no serial scalar chain.
-			   int32→float converts are exact (lane sums ≤ 4·15·127 = 7620). */
-			{
-				const __m256i qv     = _mm256_loadu_si256((const __m256i *)q);
-				const __m256i lomask = _mm256_set1_epi8(0x0F);
-				const __m256i lowA = _mm256_and_si256(qv, lomask);
-				const __m256i hiB  = _mm256_and_si256(_mm256_srli_epi16(qv, 4), lomask);
-				const __m256i xA   = _mm256_loadu_si256((const __m256i *)(xb + g));
-				const __m256i xB   = _mm256_loadu_si256((const __m256i *)(xb + g + 32));
-				const __m256i ones16 = _mm256_set1_epi16(1);
-
-				const __m256i pA = _mm256_madd_epi16(_mm256_maddubs_epi16(lowA, xA), ones16);
-				const __m256i pB = _mm256_madd_epi16(_mm256_maddubs_epi16(hiB,  xB), ones16);
-
-				get_scale_min_k4(is + 0, sc, &s, &m);
-				facc = _mm256_fmadd_ps(_mm256_set1_ps(xs[sb] * d * s),
-				                       _mm256_cvtepi32_ps(pA), facc);
-				minf[is + 0] = (float)m * axs[sb];
-				sb++;
-				get_scale_min_k4(is + 1, sc, &s, &m);
-				facc = _mm256_fmadd_ps(_mm256_set1_ps(xs[sb] * d * s),
-				                       _mm256_cvtepi32_ps(pB), facc);
-				minf[is + 1] = (float)m * axs[sb];
-				sb++;
-			}
-			q  += 32;
-			is += 2;
-			continue;
+			iqxA = vaddvq_s32(neon_dot16(neon_dot16(vdupq_n_s32(0), loA0, xA0), loA1, xA1));
+			iqxB = vaddvq_s32(neon_dot16(neon_dot16(vdupq_n_s32(0), hiB0, xB0), hiB1, xB1));
 #elif defined(HAKM_AVX2)
 			/* 32 weight bytes → low nibbles = sub-block A (xb[g..g+31]),
 			   high nibbles = sub-block B (xb[g+32..g+63]). maddubs does the
@@ -286,7 +307,6 @@ float q4k_vec_dot(const void *w_row, int n_in, const int8_t *xq,
 				iqxB += (q[l] >> 4)  * xbv;
 			}
 #endif
-#if !(defined(HAKM_AVX2) && defined(__FMA__))
 			/* +term needs the per-row integer MAC; -term folds precomputed
 			   axs = scale·Σx (so xs·(… − dmin·m·Σx) = … − dmin·m·axs). */
 			get_scale_min_k4(is + 0, sc, &s, &m);
@@ -296,25 +316,10 @@ float q4k_vec_dot(const void *w_row, int n_in, const int8_t *xq,
 
 			q  += 32;
 			is += 2;
-#endif
 		}
-#if defined(HAKM_AVX2) && defined(__FMA__)
-		/* fold this superblock's 8 min terms (m·axs) into fmin with one vector
-		   FMA — dmin is constant over the superblock. */
-		fmin = _mm256_fmadd_ps(_mm256_set1_ps(dmin), _mm256_loadu_ps(minf), fmin);
-#endif
 	}
-#if defined(HAKM_AVX2) && defined(__FMA__)
-	{	/* one horizontal sum per row: (Σ +term) − (Σ −term) */
-		__m256 v = _mm256_sub_ps(facc, fmin);
-		__m128 lo = _mm_add_ps(_mm256_castps256_ps128(v),
-		                       _mm256_extractf128_ps(v, 1));
-		lo = _mm_hadd_ps(lo, lo);
-		lo = _mm_hadd_ps(lo, lo);
-		acc += _mm_cvtss_f32(lo);
-	}
-#endif
 	return acc;
+#endif
 }
 
 /* One Q6_K row · int8 activation. Element layout mirrors dequant_q6_K: each
@@ -327,57 +332,100 @@ float q4k_vec_dot(const void *w_row, int n_in, const int8_t *xq,
 float q6k_vec_dot(const void *w_row, int n_in, const int8_t *xq, const float *xs) {
 	const block_q6_K *b = (const block_q6_K *)w_row;
 	int nb = n_in / QK_K;
+#if defined(HAKM_AVX2) && defined(__FMA__)
+	/* q built UNSIGNED (0..63) so maddubs applies; the -32 bias comes off in
+	   int16 (maddubs of 32 against x: |2·63·127| + |2·32·127| < 32767). The
+	   per-16 scales ride the madd that folds pairs to int32 (the low 128 bits
+	   are the group's first 16 weights), so no int32 multiply and no scales
+	   built from scalars; the eight groups feed two accumulators, and d comes
+	   in once a block */
+	const __m256i lo4 = _mm256_set1_epi8(0x0F), m30 = _mm256_set1_epi8(0x30), b32 = _mm256_set1_epi8(32);
+	__m256 acc = _mm256_setzero_ps();
+	for (int i = 0; i < nb; i++) {
+		/* the block's 16 scales as int32 lanes holding the int16 twice, so a
+		   permute puts scale j in the low half and j + 1 in the high */
+		__m256i s0 = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)b[i].scales));
+		__m256i s1 = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(b[i].scales + 8)));
+		const __m256i m16 = _mm256_set1_epi32(0xFFFF);
+		s0 = _mm256_or_si256(_mm256_and_si256(s0, m16), _mm256_slli_epi32(s0, 16));
+		s1 = _mm256_or_si256(_mm256_and_si256(s1, m16), _mm256_slli_epi32(s1, 16));
+		__m256 ta = _mm256_setzero_ps(), tb = ta;
+		for (int h = 0; h < 2; h++) {
+			const uint8_t *ql = b[i].ql + 64 * h, *qh = b[i].qh + 32 * h;
+			const int8_t *x = xq + (size_t)i * QK_K + 128 * h;
+			const float *xsh = xs + 8 * i + 4 * h;
+			const __m256i sc = h ? s1 : s0;
+			const __m256i qlA = _mm256_loadu_si256((const __m256i *)ql);
+			const __m256i qlB = _mm256_loadu_si256((const __m256i *)(ql + 32));
+			const __m256i qhv = _mm256_loadu_si256((const __m256i *)qh);
+			const __m256i q[4] = {
+				_mm256_or_si256(_mm256_and_si256(qlA, lo4), _mm256_and_si256(_mm256_slli_epi16(qhv, 4), m30)),
+				_mm256_or_si256(_mm256_and_si256(qlB, lo4), _mm256_and_si256(_mm256_slli_epi16(qhv, 2), m30)),
+				_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qlA, 4), lo4), _mm256_and_si256(qhv, m30)),
+				_mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qlB, 4), lo4), _mm256_and_si256(_mm256_srli_epi16(qhv, 2), m30)),
+			};
+			for (int g = 0; g < 4; g++) {
+				const __m256i xv = _mm256_loadu_si256((const __m256i *)(x + 32 * g));
+				const __m256i p = _mm256_sub_epi16(_mm256_maddubs_epi16(q[g], xv), _mm256_maddubs_epi16(b32, xv));
+				const __m256i sg = _mm256_permutevar8x32_epi32(sc, _mm256_setr_epi32(2 * g, 2 * g, 2 * g, 2 * g,
+				                                                   2 * g + 1, 2 * g + 1, 2 * g + 1, 2 * g + 1));
+				const __m256 v = _mm256_cvtepi32_ps(_mm256_madd_epi16(p, sg));
+				if (g & 1) tb = _mm256_fmadd_ps(v, _mm256_broadcast_ss(xsh + g), tb);
+				else       ta = _mm256_fmadd_ps(v, _mm256_broadcast_ss(xsh + g), ta);
+			}
+		}
+		acc = _mm256_fmadd_ps(_mm256_add_ps(ta, tb), _mm256_set1_ps(f16_to_f32(b[i].d)), acc);
+	}
+	__m128 lo = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+	lo = _mm_hadd_ps(lo, lo);
+	lo = _mm_hadd_ps(lo, lo);
+	return _mm_cvtss_f32(lo);
+#elif defined(__ARM_NEON)
+	/* the scalar loop's integer sums, 16 weights a step, and its float fold in
+	   its order, so the same result to the bit. Values built unsigned (0..63)
+	   from the nibble and the two high bits, then less 32 */
+	const uint8x16_t m4 = vdupq_n_u8(0x0F), m30 = vdupq_n_u8(0x30);
+	const int8x16_t b32 = vdupq_n_s8(32);
 	float acc = 0.0f;
 	int sb = 0;                       /* global 32-block index -> xs[] */
-#if defined(HAKM_AVX2) && defined(__FMA__)
-	__m256 facc = _mm256_setzero_ps();
-#endif
-
 	for (int i = 0; i < nb; i++) {
 		const float d = f16_to_f32(b[i].d);
 		const uint8_t *ql = b[i].ql;
 		const uint8_t *qh = b[i].qh;
 		const int8_t  *sc = b[i].scales;
 		const int8_t  *xb = xq + (size_t)i * QK_K;
-
 		for (int half = 0; half < 2; half++) {
-#if defined(HAKM_AVX2) && defined(__FMA__)
-			/* q built UNSIGNED (0..63) so maddubs applies (u8*s8 pairs,
-			   |2*63*127| < 32767); the -32 bias becomes 32*sum(x) subtracted on
-			   the int32 lanes. madd folds to 8 int32 lanes of 4 elements each:
-			   lanes 0-3 = the group's first 16 elements, so the per-16 weight
-			   scales apply with one mullo. */
-			const __m256i qlA  = _mm256_loadu_si256((const __m256i *)ql);        /* ql[0..31] */
-			const __m256i qlB  = _mm256_loadu_si256((const __m256i *)(ql + 32)); /* ql[32..63] */
-			const __m256i qh32 = _mm256_loadu_si256((const __m256i *)qh);        /* qh[0..31] */
-			const __m256i lo4   = _mm256_set1_epi8(0x0F);
-			const __m256i hi2m  = _mm256_set1_epi8(3);
-			const __m256i m0x30 = _mm256_set1_epi8(0x30);
-			const __m256i ones8  = _mm256_set1_epi8(1);
-			const __m256i ones16 = _mm256_set1_epi16(1);
-
-			for (int g = 0; g < 4; g++) {
-				const __m256i nib = (g == 0) ? _mm256_and_si256(qlA, lo4)
-				                  : (g == 1) ? _mm256_and_si256(qlB, lo4)
-				                  : (g == 2) ? _mm256_and_si256(_mm256_srli_epi16(qlA, 4), lo4)
-				                             : _mm256_and_si256(_mm256_srli_epi16(qlB, 4), lo4);
-				const __m256i hb = _mm256_and_si256(
-					_mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qh32, 2 * g), hi2m), 4),
-					m0x30);
-				const __m256i qu = _mm256_or_si256(nib, hb);
-				const __m256i xv = _mm256_loadu_si256((const __m256i *)(xb + g * 32));
-
-				const __m256i ps  = _mm256_madd_epi16(_mm256_maddubs_epi16(qu, xv), ones16);
-				const __m256i sx  = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, xv), ones16);
-				const __m256i sgn = _mm256_sub_epi32(ps, _mm256_slli_epi32(sx, 5));   /* -32 bias */
-				const __m256i sv  = _mm256_set_epi32(sc[2*g+1], sc[2*g+1], sc[2*g+1], sc[2*g+1],
-				                                     sc[2*g],   sc[2*g],   sc[2*g],   sc[2*g]);
-				const __m256i scaled = _mm256_mullo_epi32(sgn, sv);
-				facc = _mm256_fmadd_ps(_mm256_set1_ps(xs[sb + g] * d),
-				                       _mm256_cvtepi32_ps(scaled), facc);
+			int32_t s[8];             /* group g's first 16 in s[2g], second in s[2g+1] */
+			for (int c = 0; c < 2; c++) {
+				const uint8x16_t la = vld1q_u8(ql + 16 * c), lb = vld1q_u8(ql + 32 + 16 * c);
+				const uint8x16_t h  = vld1q_u8(qh + 16 * c);
+				const int8x16_t q[4] = {
+					vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(la, m4), vandq_u8(vshlq_n_u8(h, 4), m30))), b32),
+					vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vandq_u8(lb, m4), vandq_u8(vshlq_n_u8(h, 2), m30))), b32),
+					vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(la, 4), vandq_u8(h, m30))), b32),
+					vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(vshrq_n_u8(lb, 4), vandq_u8(vshrq_n_u8(h, 2), m30))), b32),
+				};
+				for (int g = 0; g < 4; g++)
+					s[2 * g + c] = vaddvq_s32(neon_dot16(vdupq_n_s32(0), q[g], vld1q_s8(xb + 32 * g + 16 * c)));
 			}
+			for (int g = 0; g < 4; g++)
+				acc += xs[sb + g] * d * (float)(sc[2 * g] * s[2 * g] + sc[2 * g + 1] * s[2 * g + 1]);
+			sb += 4;
+			xb += 128; ql += 64; qh += 32; sc += 8;
+		}
+	}
+	return acc;
 #else
-			/* scalar reference: 4 interleaved groups, per-16 int sums */
+	float acc = 0.0f;
+	int sb = 0;                       /* global 32-block index -> xs[] */
+	for (int i = 0; i < nb; i++) {
+		const float d = f16_to_f32(b[i].d);
+		const uint8_t *ql = b[i].ql;
+		const uint8_t *qh = b[i].qh;
+		const int8_t  *sc = b[i].scales;
+		const int8_t  *xb = xq + (size_t)i * QK_K;
+		for (int half = 0; half < 2; half++) {
+			/* 4 interleaved groups, per-16 int sums */
 			int32_t s0a=0,s0b=0,s1a=0,s1b=0,s2a=0,s2b=0,s3a=0,s3b=0;
 			for (int l = 0; l < 32; l++) {
 				const int q1 = ((ql[l]      & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
@@ -396,21 +444,12 @@ float q6k_vec_dot(const void *w_row, int n_in, const int8_t *xq, const float *xs
 			acc += xs[sb + 1] * d * (float)(sc[2] * s1a + sc[3] * s1b);
 			acc += xs[sb + 2] * d * (float)(sc[4] * s2a + sc[5] * s2b);
 			acc += xs[sb + 3] * d * (float)(sc[6] * s3a + sc[7] * s3b);
-#endif
 			sb += 4;
 			xb += 128; ql += 64; qh += 32; sc += 8;
 		}
 	}
-#if defined(HAKM_AVX2) && defined(__FMA__)
-	{
-		__m128 lo = _mm_add_ps(_mm256_castps256_ps128(facc),
-		                       _mm256_extractf128_ps(facc, 1));
-		lo = _mm_hadd_ps(lo, lo);
-		lo = _mm_hadd_ps(lo, lo);
-		acc += _mm_cvtss_f32(lo);
-	}
-#endif
 	return acc;
+#endif
 }
 
 size_t quant_row_bytes(int type, int nelem) {
@@ -487,18 +526,7 @@ float q8_0_vec_dot(const void *w_row, int n_in, const int8_t *xq, const float *x
 	for (int i = 0; i < nb; i++) {
 		int8x16_t w0 = vld1q_s8(b[i].qs), w1 = vld1q_s8(b[i].qs + 16);
 		int8x16_t x0 = vld1q_s8(xq + (size_t)i * 32), x1 = vld1q_s8(xq + (size_t)i * 32 + 16);
-		int32x4_t s = vdupq_n_s32(0);
-#if defined(HAKM_NEON_DOTPROD)
-		s = vdotq_s32(s, w0, x0);
-		s = vdotq_s32(s, w1, x1);
-#else
-		/* One product per 16-bit lane, widened to 32 bits right away: stacking four
-		   (up to 4 x 16384) in one int16 lane overflowed on large weights. */
-		s = vpadalq_s16(s, vmull_s8(vget_low_s8(w0),  vget_low_s8(x0)));
-		s = vpadalq_s16(s, vmull_s8(vget_high_s8(w0), vget_high_s8(x0)));
-		s = vpadalq_s16(s, vmull_s8(vget_low_s8(w1),  vget_low_s8(x1)));
-		s = vpadalq_s16(s, vmull_s8(vget_high_s8(w1), vget_high_s8(x1)));
-#endif
+		int32x4_t s = neon_dot16(neon_dot16(vdupq_n_s32(0), w0, x0), w1, x1);
 		acc += f16_to_f32(b[i].d) * xs[i] * (float)vaddvq_s32(s);
 	}
 	return acc;

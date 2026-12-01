@@ -89,6 +89,37 @@ static int batch_matches_decode(int gs, int hd, int pos0, int n, int jobs) {
 	return same;
 }
 
+/* a decoded token's attention (att_decode: grouped heads, split over the pool
+   from position 64) against att_heads one head at a time, to the bit */
+static int decode_matches_heads(int gs, int hd, int pos) {
+	hakm_ctx *c = calloc(1, sizeof(*c));
+	c->n_kv_heads = 3; c->n_heads = 3 * gs; c->head_dim = hd;
+	c->q_dim = c->n_heads * hd; c->kv_dim = c->n_kv_heads * hd;
+	c->n_layers = 2; c->max_seq = pos + 3;
+	size_t cache = (size_t)c->n_layers * c->max_seq * c->kv_dim;
+	c->k_cache = calloc(cache, sizeof(hakm_kv_t));
+	c->v_cache = calloc(cache, sizeof(hakm_kv_t));
+	c->att_scores = calloc((size_t)hakm_nthreads() * att_dscratch(c), sizeof(float));
+	float *q = malloc((size_t)c->q_dim * sizeof(float));
+	float *att = malloc((size_t)c->q_dim * sizeof(float));
+	float *ref = calloc((size_t)c->q_dim, sizeof(float));
+	float *sc = malloc((size_t)c->max_seq * sizeof(float));
+	float *kv = malloc((size_t)c->kv_dim * 2 * sizeof(float));
+	for (int s = 0; s <= pos; s++)
+		for (int l = 0; l < c->n_layers; l++) {
+			for (int i = 0; i < 2 * c->kv_dim; i++) kv[i] = 2.0f * frand();
+			kv_put(c, l, s, kv, kv + c->kv_dim);
+		}
+	for (int i = 0; i < c->q_dim; i++) q[i] = 2.0f * frand();
+	for (int i = 0; i < c->q_dim; i++) att[i] = 7.0f;   /* att_decode clears it */
+	att_decode(c, 1, pos, q, att);
+	att_heads(c, 1, pos, q, 0, c->n_heads, ref, sc);
+	int same = !memcmp(ref, att, (size_t)c->q_dim * sizeof(float));
+	free(c->k_cache); free(c->v_cache); free(c->att_scores);
+	free(q); free(att); free(ref); free(sc); free(kv); free(c);
+	return same;
+}
+
 typedef struct { int hits, run; } pool_job;
 static void pool_run(void *a) { pool_job *j = (pool_job *)a; j->hits++; }
 
@@ -137,6 +168,17 @@ int main(void) {
 		if (bad) printf("  %d of %d shapes differ\n", bad, runs);
 	}
 
+	{
+		static const int gss[] = { 1, 2, 3, 4, 8 }, hds[] = { 128, 64, 40, 56 };
+		static const int poss[] = { 0, 1, 5, 31, 63, 64, 100, 257 };
+		int bad = 0, runs = 0;
+		for (int a = 0; a < 5; a++) for (int h = 0; h < 4; h++)
+			for (int p = 0; p < 8; p++, runs++)
+				bad += !decode_matches_heads(gss[a], hds[h], poss[p]);
+		ck(bad == 0, "grouped decode attention gives att_heads' outputs to the bit");
+		if (bad) printf("  %d of %d shapes differ\n", bad, runs);
+	}
+
 	{	/* the vector exp, through softmax_fast and silu_mul, against double at
 		   every tail length: a couple of ulps, sums of one, no NaN or overflow
 		   at the clamps, no lane past n touched (ASan) */
@@ -175,7 +217,9 @@ int main(void) {
 		bad += far[1] > 1e-30f || far[3] > 1e-30f || fabs(tot - 1) > 1e-6;
 		float sg[4] = { 100, -100, 1e4f, -1e4f }, su[4] = { 1, 1, 1, 1 };
 		silu_mul(sg, su, 4);
-		bad += sg[0] != 100 || sg[2] != 1e4f || !(fabs(sg[1]) < 1e-30f) || !(fabs(sg[3]) < 1e-30f);
+		/* a few ulps at the top: -ffast-math (the release flags) divides by a
+		   refined reciprocal, 99.9999924 for 100 */
+		bad += fabsf(sg[0] - 100) > 1e-4f || fabsf(sg[2] - 1e4f) > 1e-2f || !(fabs(sg[1]) < 1e-30f) || !(fabs(sg[3]) < 1e-30f);
 		(void)one;
 		ck(bad == 0, "softmax_fast and silu_mul hold at the clamps");
 		if (ws >= 5e-7 || wu >= 5e-7 || bad) printf("  softmax %.3g silu %.3g bad %d\n", ws, wu, bad);

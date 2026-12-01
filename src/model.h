@@ -6,8 +6,10 @@
 
 /* KV cache element: f16 where the hardware converts cheaply (halves attention
  * memory traffic + cache RAM — ~300MB back at ctx 4096 on the 7B), f32
- * elsewhere (scalar per-element converts would tax weak boxes like iSh). */
-#if (defined(__F16C__) && defined(__FMA__)) || defined(__aarch64__)
+ * elsewhere (scalar per-element converts would tax weak boxes like iSh).
+ * HAKM_NEON_MODEL builds the arm64 path on another host against tests/neon's
+ * model of the intrinsics (make arm-check). */
+#if (defined(__F16C__) && defined(__FMA__)) || defined(__aarch64__) || defined(HAKM_NEON_MODEL)
 #define HAKM_KV_F16 1
 typedef uint16_t hakm_kv_t;
 #else

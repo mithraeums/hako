@@ -30,6 +30,7 @@ static int shaped(const mlf2_tensor *t, uint64_t cols, uint64_t rows) {
 }
 
 static int batch_scratch(hakm_ctx *c, int cap);
+static size_t att_dscratch(const hakm_ctx *c);
 
 hakm_ctx *hakm_ctx_new(const char *path, int max_seq) {
 	hakm_ctx *c = calloc(1, sizeof(*c));
@@ -143,7 +144,7 @@ hakm_ctx *hakm_ctx_new(const char *path, int max_seq) {
 	c->logits   = calloc(V, sizeof(float));
 	c->k_cache  = calloc((size_t)c->n_layers * max_seq * KV, sizeof(hakm_kv_t));
 	c->v_cache  = calloc((size_t)c->n_layers * max_seq * KV, sizeof(hakm_kv_t));
-	c->att_scores = calloc((size_t)hakm_nthreads() * max_seq, sizeof(float));
+	c->att_scores = calloc((size_t)hakm_nthreads() * att_dscratch(c), sizeof(float));
 	if (!c->xb || !c->xn || !c->q || !c->k || !c->v || !c->att_out ||
 	    !c->gate_buf || !c->up_buf || !c->deq ||
 	    !c->k_cache || !c->v_cache || !c->logits || !c->att_scores) { hakm_ctx_free(c); return NULL; }
@@ -208,49 +209,87 @@ static void qk_rope(const hakm_ctx *c, const layer_t *L, float *q, float *k, int
 
 
 
-/* ── KV cache element access (f16 or f32 per HAKM_KV_F16) ── */
+/* ── KV cache element access (f16 or f32 per HAKM_KV_F16) ──
+ * Halves go eight floats at a time through v8: one AVX2 register on x86, two
+ * NEON registers on arm64 (or tests/neon's model of them on another host,
+ * HAKM_NEON_MODEL, for arm-check). Every lane does the same fused arithmetic
+ * on both and sums reduce in the same order, so a dot is the same on either */
 #ifdef HAKM_KV_F16
 #if defined(__F16C__) && defined(__FMA__)
 #include <immintrin.h>
-static inline void kv_store(hakm_kv_t *dst, const float *src, int n) {
-	for (int d = 0; d < n; d += 8)
-		_mm_storeu_si128((__m128i *)(dst + d),
-			_mm256_cvtps_ph(_mm256_loadu_ps(src + d), _MM_FROUND_TO_NEAREST_INT));
+typedef __m256 v8;
+static inline v8 v8_zero(void) { return _mm256_setzero_ps(); }
+static inline v8 v8_load(const float *p) { return _mm256_loadu_ps(p); }
+static inline void v8_store(float *p, v8 a) { _mm256_storeu_ps(p, a); }
+static inline void v8_store_lo(float *p, v8 a) { _mm_storeu_ps(p, _mm256_castps256_ps128(a)); }
+static inline void v8_store_hi(float *p, v8 a) { _mm_storeu_ps(p, _mm256_extractf128_ps(a, 1)); }
+static inline v8 v8_set1(float x) { return _mm256_set1_ps(x); }
+static inline v8 v8_mul(v8 a, v8 b) { return _mm256_mul_ps(a, b); }
+static inline v8 v8_fma(v8 a, v8 b, v8 c) { return _mm256_fmadd_ps(a, b, c); }   /* a·b + c, fused */
+static inline v8 v8_half(const hakm_kv_t *p) { return _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)p)); }
+static inline void v8_tohalf(hakm_kv_t *p, v8 a) {
+	_mm_storeu_si128((__m128i *)p, _mm256_cvtps_ph(a, _MM_FROUND_TO_NEAREST_INT));
 }
-static inline float kv_dot(const float *q, const hakm_kv_t *k, int n) {
-	__m256 acc = _mm256_setzero_ps();
-	for (int d = 0; d < n; d += 8)
-		acc = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(k + d))),
-		                      _mm256_loadu_ps(q + d), acc);
-	__m128 lo = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+/* the lanes' total, ((a0 + a4) + (a1 + a5)) + ((a2 + a6) + (a3 + a7)) */
+static inline float v8_hsum(v8 a) {
+	__m128 lo = _mm_add_ps(_mm256_castps256_ps128(a), _mm256_extractf128_ps(a, 1));
 	lo = _mm_hadd_ps(lo, lo);
 	lo = _mm_hadd_ps(lo, lo);
 	return _mm_cvtss_f32(lo);
 }
-static inline void kv_axpy(float w, const hakm_kv_t *v, float *out, int n) {
-	const __m256 wv = _mm256_set1_ps(w);
-	for (int d = 0; d < n; d += 8) {
-		__m256 o = _mm256_loadu_ps(out + d);
-		o = _mm256_fmadd_ps(wv, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(v + d))), o);
-		_mm256_storeu_ps(out + d, o);
-	}
+/* eight totals at once, each in v8_hsum's order: lane j is a[j]'s */
+static inline v8 v8_hsum8(const v8 a[8]) {
+	__m256 c04 = _mm256_add_ps(_mm256_permute2f128_ps(a[0], a[4], 0x20), _mm256_permute2f128_ps(a[0], a[4], 0x31));
+	__m256 c15 = _mm256_add_ps(_mm256_permute2f128_ps(a[1], a[5], 0x20), _mm256_permute2f128_ps(a[1], a[5], 0x31));
+	__m256 c26 = _mm256_add_ps(_mm256_permute2f128_ps(a[2], a[6], 0x20), _mm256_permute2f128_ps(a[2], a[6], 0x31));
+	__m256 c37 = _mm256_add_ps(_mm256_permute2f128_ps(a[3], a[7], 0x20), _mm256_permute2f128_ps(a[3], a[7], 0x31));
+	return _mm256_hadd_ps(_mm256_hadd_ps(c04, c15), _mm256_hadd_ps(c26, c37));
 }
-#else	/* aarch64: __fp16 converts in hardware */
-static inline void kv_store(hakm_kv_t *dst, const float *src, int n) {
-	__fp16 *h = (__fp16 *)dst;
-	for (int d = 0; d < n; d++) h[d] = (__fp16)src[d];
+#else	/* arm64: halves convert in hardware */
+#include <arm_neon.h>
+typedef struct { float32x4_t lo, hi; } v8;
+static inline v8 v8_zero(void) { v8 r = { vdupq_n_f32(0.0f), vdupq_n_f32(0.0f) }; return r; }
+static inline v8 v8_load(const float *p) { v8 r = { vld1q_f32(p), vld1q_f32(p + 4) }; return r; }
+static inline void v8_store(float *p, v8 a) { vst1q_f32(p, a.lo); vst1q_f32(p + 4, a.hi); }
+static inline void v8_store_lo(float *p, v8 a) { vst1q_f32(p, a.lo); }
+static inline void v8_store_hi(float *p, v8 a) { vst1q_f32(p, a.hi); }
+static inline v8 v8_set1(float x) { v8 r = { vdupq_n_f32(x), vdupq_n_f32(x) }; return r; }
+static inline v8 v8_mul(v8 a, v8 b) { v8 r = { vmulq_f32(a.lo, b.lo), vmulq_f32(a.hi, b.hi) }; return r; }
+static inline v8 v8_fma(v8 a, v8 b, v8 c) { v8 r = { vfmaq_f32(c.lo, a.lo, b.lo), vfmaq_f32(c.hi, a.hi, b.hi) }; return r; }
+static inline v8 v8_half(const hakm_kv_t *p) {
+	v8 r = { vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p))), vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(p + 4))) };
+	return r;
 }
-static inline float kv_dot(const float *q, const hakm_kv_t *k, int n) {
-	const __fp16 *h = (const __fp16 *)k;
-	float acc = 0.0f;
-	for (int d = 0; d < n; d++) acc += q[d] * (float)h[d];
-	return acc;
+static inline void v8_tohalf(hakm_kv_t *p, v8 a) {
+	vst1_u16(p, vreinterpret_u16_f16(vcvt_f16_f32(a.lo)));
+	vst1_u16(p + 4, vreinterpret_u16_f16(vcvt_f16_f32(a.hi)));
 }
-static inline void kv_axpy(float w, const hakm_kv_t *v, float *out, int n) {
-	const __fp16 *h = (const __fp16 *)v;
-	for (int d = 0; d < n; d++) out[d] += w * (float)h[d];
+/* lo + hi is x86's first step; two pairwise adds are its two hadds */
+static inline float v8_hsum(v8 a) {
+	float32x4_t s = vaddq_f32(a.lo, a.hi);
+	s = vpaddq_f32(s, s);
+	return vgetq_lane_f32(vpaddq_f32(s, s), 0);
+}
+static inline v8 v8_hsum8(const v8 a[8]) {
+	float32x4_t s[8];
+	for (int k = 0; k < 8; k++) s[k] = vaddq_f32(a[k].lo, a[k].hi);
+	v8 r = { vpaddq_f32(vpaddq_f32(s[0], s[1]), vpaddq_f32(s[2], s[3])),
+	         vpaddq_f32(vpaddq_f32(s[4], s[5]), vpaddq_f32(s[6], s[7])) };
+	return r;
 }
 #endif
+static inline void kv_store(hakm_kv_t *dst, const float *src, int n) {
+	for (int d = 0; d < n; d += 8) v8_tohalf(dst + d, v8_load(src + d));
+}
+static inline float kv_dot(const float *q, const hakm_kv_t *k, int n) {
+	v8 acc = v8_zero();
+	for (int d = 0; d < n; d += 8) acc = v8_fma(v8_half(k + d), v8_load(q + d), acc);
+	return v8_hsum(acc);
+}
+static inline void kv_axpy(float w, const hakm_kv_t *v, float *out, int n) {
+	const v8 wv = v8_set1(w);
+	for (int d = 0; d < n; d += 8) v8_store(out + d, v8_fma(wv, v8_half(v + d), v8_load(out + d)));
+}
 #else	/* f32 cache */
 static inline void kv_store(hakm_kv_t *dst, const float *src, int n) {
 	memcpy(dst, src, (size_t)n * sizeof(float));
@@ -276,7 +315,7 @@ static void kv_put(hakm_ctx *c, int l, int pos, const float *k, const float *v) 
 
 /* ── threaded attention ──
  * One GQA attention pass for token-row range [b0,b1) of a batch (each row has
- * its own scores slice in bgate, so rows are independent), or for head range
+ * its own scores slice in bscores, so rows are independent), or for head range
  * [h0,h1) of a single decode token (each job gets its own att_scores slice).
  * Both run on the same worker pool the matmuls use. */
 typedef struct {
@@ -318,24 +357,19 @@ static size_t att_scratch(const hakm_ctx *c) {
 	return (size_t)ATT_R * (c->n_heads / c->n_kv_heads) * c->max_seq + (size_t)ATT_BS * c->head_dim;
 }
 
-#if defined(HAKM_KV_F16) && defined(__F16C__) && defined(__FMA__)
-#define HAKM_ATTG 1
-/* eight sums reduced at once, each in kv_dot's order ((a0 + a4) + (a1 + a5))
-   + ((a2 + a6) + (a3 + a7)): lane j of the result is a[j]'s total */
-static inline __m256 att_hsum8(const __m256 a[8]) {
-	__m256 c04 = _mm256_add_ps(_mm256_permute2f128_ps(a[0], a[4], 0x20), _mm256_permute2f128_ps(a[0], a[4], 0x31));
-	__m256 c15 = _mm256_add_ps(_mm256_permute2f128_ps(a[1], a[5], 0x20), _mm256_permute2f128_ps(a[1], a[5], 0x31));
-	__m256 c26 = _mm256_add_ps(_mm256_permute2f128_ps(a[2], a[6], 0x20), _mm256_permute2f128_ps(a[2], a[6], 0x31));
-	__m256 c37 = _mm256_add_ps(_mm256_permute2f128_ps(a[3], a[7], 0x20), _mm256_permute2f128_ps(a[3], a[7], 0x31));
-	return _mm256_hadd_ps(_mm256_hadd_ps(c04, c15), _mm256_hadd_ps(c26, c37));
+/* the same for a decode job: one row, so a score row per head of a group */
+static size_t att_dscratch(const hakm_ctx *c) {
+	return (size_t)(c->n_heads / c->n_kv_heads) * c->max_seq + (size_t)ATT_BS * c->head_dim;
 }
+
+#ifdef HAKM_KV_F16
+#define HAKM_ATTG 1
 
 /* keys or values s0 .. s0 + nb - 1 of a head, widened to f32 (exactly), and
    zero rows up to the next four */
 static inline void att_widen(float *blk, const hakm_kv_t *src, int s0, int nb, int hd) {
 	const hakm_kv_t *p = src + (size_t)s0 * hd;
-	for (int i = 0; i < nb * hd; i += 8)
-		_mm256_storeu_ps(blk + i, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(p + i))));
+	for (int i = 0; i < nb * hd; i += 8) v8_store(blk + i, v8_half(p + i));
 	for (int i = nb * hd; i < ((nb + 3) & ~3) * hd; i++) blk[i] = 0.0f;
 }
 
@@ -345,83 +379,85 @@ static inline void att_widen(float *blk, const hakm_kv_t *src, int s0, int nb, i
 static inline __attribute__((always_inline))
 void att_av2(int nv, const float *blk, int hd, int d, const float *wa, const float *wb,
              int ea, int eb, float *oa, float *ob) {
-	__m256 x[4], y[4];
-	for (int j = 0; j < nv; j++) { x[j] = _mm256_loadu_ps(oa + d + 8 * j); y[j] = _mm256_loadu_ps(ob + d + 8 * j); }
+	v8 x[4], y[4];
+	for (int j = 0; j < nv; j++) { x[j] = v8_load(oa + d + 8 * j); y[j] = v8_load(ob + d + 8 * j); }
 	int e = ea < eb ? ea : eb, s = 0;
 	for (; s < e; s++) {
 		const float *v = blk + (size_t)s * hd + d;
-		__m256 p = _mm256_set1_ps(wa[s]), r = _mm256_set1_ps(wb[s]);
+		v8 p = v8_set1(wa[s]), r = v8_set1(wb[s]);
 		for (int j = 0; j < nv; j++) {
-			__m256 vv = _mm256_loadu_ps(v + 8 * j);
-			x[j] = _mm256_fmadd_ps(p, vv, x[j]);
-			y[j] = _mm256_fmadd_ps(r, vv, y[j]);
+			v8 vv = v8_load(v + 8 * j);
+			x[j] = v8_fma(p, vv, x[j]);
+			y[j] = v8_fma(r, vv, y[j]);
 		}
 	}
 	for (int t = s; t < ea; t++) {
-		__m256 p = _mm256_set1_ps(wa[t]);
-		for (int j = 0; j < nv; j++) x[j] = _mm256_fmadd_ps(p, _mm256_loadu_ps(blk + (size_t)t * hd + d + 8 * j), x[j]);
+		v8 p = v8_set1(wa[t]);
+		for (int j = 0; j < nv; j++) x[j] = v8_fma(p, v8_load(blk + (size_t)t * hd + d + 8 * j), x[j]);
 	}
 	for (int t = s; t < eb; t++) {
-		__m256 r = _mm256_set1_ps(wb[t]);
-		for (int j = 0; j < nv; j++) y[j] = _mm256_fmadd_ps(r, _mm256_loadu_ps(blk + (size_t)t * hd + d + 8 * j), y[j]);
+		v8 r = v8_set1(wb[t]);
+		for (int j = 0; j < nv; j++) y[j] = v8_fma(r, v8_load(blk + (size_t)t * hd + d + 8 * j), y[j]);
 	}
-	for (int j = 0; j < nv; j++) { _mm256_storeu_ps(oa + d + 8 * j, x[j]); _mm256_storeu_ps(ob + d + 8 * j, y[j]); }
+	for (int j = 0; j < nv; j++) { v8_store(oa + d + 8 * j, x[j]); v8_store(ob + d + 8 * j, y[j]); }
 }
 
-/* rows pos .. pos + ATT_R - 1 of a batch against kv head kvh: every query of
-   the group's heads on every row (query i is row i / gs, head kvh * gs + i % gs)
-   reads each key and value once, from a block widened to f32 that stays in L1.
-   Scores go to sc (a row of max_seq floats a query), outputs are added into
-   att (rows Q apart). Every score and output element comes out in att_heads'
-   order, so the result is the same to the bit */
-static void att_group(hakm_ctx *c, int l, int kvh, int pos, const float *q, float *att,
-                      float *sc, float *blk) {
+/* rows pos .. pos + R - 1 of a batch against kv head kvh: queries [i0, i1) of
+   the group's heads on those rows (query i is row i / gs, head kvh * gs + i % gs;
+   an even count) read each key and value once, from a block widened to f32
+   that stays in L1. A batch takes ATT_R rows and every query, a decoded token
+   one row and some of the heads. Scores go to sc (a row of max_seq floats a
+   query, from i0), outputs are added into att (rows Q apart). Every score and
+   output element comes out in att_heads' order, so the result is the same to
+   the bit */
+static void att_group(hakm_ctx *c, int l, int kvh, int pos, int R, int i0, int i1,
+                      const float *q, float *att, float *sc, float *blk) {
 	int hd = c->head_dim, Q = c->q_dim, S = c->max_seq, gs = c->n_heads / c->n_kv_heads;
-	int M = ATT_R * gs, n = pos + ATT_R;   /* keys 0 .. the last row's own */
-	const __m256 vscale = _mm256_set1_ps(1.0f / sqrtf((float)hd));
+	int n = pos + R;   /* keys 0 .. the last row's own */
+	const v8 vscale = v8_set1(1.0f / sqrtf((float)hd));
 	const hakm_kv_t *kh = c->k_cache + hakm_kv_off(c, l, kvh), *vh = c->v_cache + hakm_kv_off(c, l, kvh);
 #define QROW(i) (q + (size_t)((i) / gs) * Q + (size_t)(kvh * gs + (i) % gs) * hd)
 #define OROW(i) (att + (size_t)((i) / gs) * Q + (size_t)(kvh * gs + (i) % gs) * hd)
 	for (int s0 = 0; s0 < n; s0 += ATT_BS) {
 		int nb = n - s0 < ATT_BS ? n - s0 : ATT_BS;
 		att_widen(blk, kh, s0, nb, hd);
-		for (int i = 0; i < M; i += 2) {
+		for (int i = i0; i < i1; i += 2) {
 			const float *qa = QROW(i), *qb = QROW(i + 1);
-			float *sa = sc + (size_t)i * S + s0, *sb = sa + S;
+			float *sa = sc + (size_t)(i - i0) * S + s0, *sb = sa + S;
 			for (int s = 0; s < nb; s += 4) {
 				const float *k0 = blk + (size_t)s * hd;
-				__m256 a[8];
-				for (int j = 0; j < 8; j++) a[j] = _mm256_setzero_ps();
+				v8 a[8];
+				for (int j = 0; j < 8; j++) a[j] = v8_zero();
 				for (int d = 0; d < hd; d += 8) {
-					__m256 x = _mm256_loadu_ps(qa + d), y = _mm256_loadu_ps(qb + d);
+					v8 x = v8_load(qa + d), y = v8_load(qb + d);
 					for (int j = 0; j < 4; j++) {
-						__m256 kv = _mm256_loadu_ps(k0 + (size_t)j * hd + d);
-						a[j]     = _mm256_fmadd_ps(kv, x, a[j]);
-						a[j + 4] = _mm256_fmadd_ps(kv, y, a[j + 4]);
+						v8 kv = v8_load(k0 + (size_t)j * hd + d);
+						a[j]     = v8_fma(kv, x, a[j]);
+						a[j + 4] = v8_fma(kv, y, a[j + 4]);
 					}
 				}
-				__m256 r = _mm256_mul_ps(att_hsum8(a), vscale);
+				v8 r = v8_mul(v8_hsum8(a), vscale);
 				if (s + 4 <= nb) {
-					_mm_storeu_ps(sa + s, _mm256_castps256_ps128(r));
-					_mm_storeu_ps(sb + s, _mm256_extractf128_ps(r, 1));
+					v8_store_lo(sa + s, r);
+					v8_store_hi(sb + s, r);
 				} else {
 					float t[8];
-					_mm256_storeu_ps(t, r);
+					v8_store(t, r);
 					for (int j = 0; s + j < nb; j++) { sa[s + j] = t[j]; sb[s + j] = t[4 + j]; }
 				}
 			}
 		}
 	}
-	for (int i = 0; i < M; i++) softmax_fast(sc + (size_t)i * S, pos + i / gs + 1);
+	for (int i = i0; i < i1; i++) softmax_fast(sc + (size_t)(i - i0) * S, pos + i / gs + 1);
 	for (int s0 = 0; s0 < n; s0 += ATT_BS) {
 		int nb = n - s0 < ATT_BS ? n - s0 : ATT_BS;
 		att_widen(blk, vh, s0, nb, hd);
-		for (int i = 0; i < M; i += 2) {
+		for (int i = i0; i < i1; i += 2) {
 			/* query i sees keys up to pos + its row: how many of this block */
 			int ea = pos + i / gs + 1 - s0, eb = pos + (i + 1) / gs + 1 - s0;
 			ea = ea < 0 ? 0 : ea > nb ? nb : ea;
 			eb = eb < 0 ? 0 : eb > nb ? nb : eb;
-			const float *wa = sc + (size_t)i * S + s0, *wb = wa + S;
+			const float *wa = sc + (size_t)(i - i0) * S + s0, *wb = wa + S;
 			float *oa = OROW(i), *ob = OROW(i + 1);
 			int d = 0;
 			for (; d + 32 <= hd; d += 32) att_av2(4, blk, hd, d, wa, wb, ea, eb, oa, ob);
@@ -453,7 +489,8 @@ static void att_batch_run(void *arg) {
 			float *blk = sc + (size_t)ATT_R * gs * c->max_seq;
 			memset(c->batt + (size_t)b * Q, 0, ATT_R * (size_t)Q * sizeof(float));
 			for (int kvh = 0; kvh < c->n_kv_heads; kvh++)
-				att_group(c, j->l, kvh, j->pos0 + b, c->bq + (size_t)b * Q, c->batt + (size_t)b * Q, sc, blk);
+				att_group(c, j->l, kvh, j->pos0 + b, ATT_R, 0, ATT_R * gs,
+				          c->bq + (size_t)b * Q, c->batt + (size_t)b * Q, sc, blk);
 			continue;
 		}
 #endif
@@ -465,9 +502,47 @@ static void att_batch_run(void *arg) {
 	}
 }
 
+/* heads [h0, h1) of a decoded token: with an even group, each kv head's share
+   of the range in one att_group (one row), so its keys are read once for all
+   of those heads */
 static void att_decode_run(void *arg) {
 	att_job *j = (att_job *)arg;
+#ifdef HAKM_ATTG
+	hakm_ctx *c = j->c;
+	int gs = c->n_heads / c->n_kv_heads;
+	if (!(gs & 1)) {
+		float *blk = j->scores + (size_t)gs * c->max_seq;
+		for (int kvh = j->h0 / gs; kvh * gs < j->h1; kvh++) {
+			int a = j->h0 > kvh * gs ? j->h0 - kvh * gs : 0;
+			int b = j->h1 < (kvh + 1) * gs ? j->h1 - kvh * gs : gs;
+			att_group(c, j->l, kvh, j->pos0, 1, a, b, j->q, j->att, j->scores, blk);
+		}
+		return;
+	}
+#endif
 	att_heads(j->c, j->l, j->pos0, j->q, j->h0, j->h1, j->att, j->scores);
+}
+
+/* attention of the token at pos over positions 0..pos into att: split over
+   heads (an even number each) once the context is deep enough to beat the
+   pool dispatch (~tens of µs), each job with its own att_scores slice */
+static void att_decode(hakm_ctx *c, int l, int pos, const float *q, float *att) {
+	int H = c->n_heads, T = hakm_nthreads();
+	memset(att, 0, (size_t)c->q_dim * sizeof(float));
+	if (pos < 64 || T < 2) T = 1;
+	if (T > 16) T = 16;
+	att_job aj[16];
+	int per = (H + T - 1) / T, nj = 0;
+	per += per & 1;
+	for (int t = 0; t < T; t++) {
+		int h0 = t * per, h1 = h0 + per;
+		if (h1 > H) h1 = H;
+		if (h0 >= h1) break;
+		aj[nj] = (att_job){ c, l, 0, 0, h0, h1, pos, q, att,
+		                    c->att_scores + (size_t)nj * att_dscratch(c), 0 };
+		nj++;
+	}
+	hakm_parallel(att_decode_run, aj, sizeof(att_job), nj);
 }
 
 /* the routed experts for n rows of xn (already ffn-normed), added into the
@@ -504,7 +579,7 @@ static void moe_ffn(hakm_ctx *c, const layer_t *L, int n, const float *xn, float
 }
 
 const float *hakm_forward(hakm_ctx *c, int token) {
-	int D = c->d_model, Q = c->q_dim, H = c->n_heads;
+	int D = c->d_model, Q = c->q_dim;
 	int F = c->ffn_dim, pos = c->pos;
 
 	/* 1. embedding lookup */
@@ -525,28 +600,10 @@ const float *hakm_forward(hakm_ctx *c, int token) {
 		/* 2d. write k,v into cache at this position */
 		kv_put(c, l, pos, c->k, c->v);
 
-		/* 2e. GQA attention over positions 0..pos — threaded over heads once
-		   the context is deep enough to beat the pool dispatch (~tens of µs) */
-		memset(c->att_out, 0, Q * sizeof(float));
-		int T = hakm_nthreads();
-		if (pos >= 64 && T > 1) {
-			att_job aj[16];
-			int per = (H + T - 1) / T, nj = 0;
-			for (int t = 0; t < T; t++) {
-				int h0 = t * per, h1 = h0 + per;
-				if (h1 > H) h1 = H;
-				if (h0 >= h1) break;
-				aj[nj] = (att_job){ c, l, 0, 0, h0, h1, pos, c->q, c->att_out,
-				                    c->att_scores + (size_t)nj * c->max_seq, 0 };
-				nj++;
-			}
-			hakm_parallel(att_decode_run, aj, sizeof(att_job), nj);
-		} else {
-			/* att_scores is nthreads*max_seq, so slice 0 is always a full-length
-			   scores row. gate_buf is ffn_dim and was too small whenever a model
-			   had ffn_dim < ctx — every model smaller than sho. */
-			att_heads(c, l, pos, c->q, 0, H, c->att_out, c->att_scores);
-		}
+		/* 2e. GQA attention over positions 0..pos. att_scores slices are
+		   max_seq rows, never ffn_dim: gate_buf once stood in and was too small
+		   whenever a model had ffn_dim < ctx, every model smaller than sho */
+		att_decode(c, l, pos, c->q, c->att_out);
 
 		/* 2f. output proj, residual */
 		matmul(c->xn, c->att_out, &c->model, L->wo, NULL, D, Q);
