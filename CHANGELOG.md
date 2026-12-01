@@ -7,6 +7,18 @@ All notable changes to the hako engine (`hakm`).
 ### added
 - `il_nll_each`: the integer loss of each window as well as their sum, the same integers on every machine; Spelaeum's rule 3 asks whether a gain holds across the windows, not only on average
 
+### changed
+- **faster on the CPU than llama.cpp on this Mac, short prompts and long.** a 4-core i3, warm, against llama.cpp on the same file and machine. Qwen3 0.6B at q8_0 reads a 512-token prompt at 236 tok/s (llama.cpp 213; this engine was 77) and a 2,048-token one at 198 (174; was 35), and writes 36 to 37 (36; was 29.5), 24 deep in a 2,048-token context (14.1; was 14.7). at q4_k_m it reads 502 (369; was 129) and 345 at 2,048 (264), and writes 58 (56; was 56). hako-sho 3B reads a 2,048-token prompt in 27 s (was 160 s) and writes at 12.2 tok/s (was 10.4)
+- **q4_k and q6_k batches are nearer exact arithmetic.** each 32-weight block is summed on its own (worst 2e-5 of the dot against 3e-4 on the model's rows). against a pass in doubles over the same weights, Qwen3 0.6B q4_k_m's perplexity is 0.04% off where the old path was 0.3% off, low by luck, so it reads 0.2% higher than before and a q4_k model's text can part from the old after a few dozen tokens. q8_0 perplexity is the same within noise (31.646 against 31.648 over 6,144 tokens)
+- q8_0 rows are dotted four at a time against two activations, each sum in the one-row dot's order, the four rows' scales converted and multiplied at once
+- q4_k and q6_k batches pack eight rows so each register lane is one row: one maddubs gives eight rows' partial dots, eight groups add in int16, the scales come in per lane. the pack is a few KB per eight rows, made once a matmul, so the weights stay mapped from the file (llama.cpp keeps a repacked copy of the model; it has no such kernel for q6_k on x86)
+- q, k and v go in one pass over the threads, gate, up and SwiGLU in another, the activations quantized once; a pass over the weight rows takes as many activations as fit a core's L2
+- the KV cache is kept head by head, each head's positions one contiguous run: with every head's row side by side, each key was a 2 KB jump on the 0.6B and the jumps fell in two of L1's 64 sets. the on-disk prefix files are version 2 in the same layout; a version 1 file is a miss and is written again
+- batched attention takes eight rows at a time with every query head of a kv head, so each key and value is read once for all of them: a block of 32 keys or values is widened to f32 once and read from L1, two queries share each load, eight scores reduce at once. rows are dealt round-robin (a later row costs more). every score and output element is still summed in decode's order, so a prompt read in one batch gives the logits of one read token by token, to the bit; `test_attn` holds the two to the bit over 180 shapes
+- softmax and SwiGLU in the engine use a vector exp, within 3 ulp of libm's after the arithmetic around it; topk_gates and the trainer keep libm's
+- rope works out its angles once a position, not once a head; halves convert in hardware (F16C, arm64)
+- the norms, rope, the KV cache write, the residuals and quantizing activations run across the threads; the thread pool spins a few thousand pauses before it sleeps, where a condvar wake for each of a token's ~200 dispatches left the workers waiting 40% of the time
+
 ## [v0.0.8] - 2026-11-20
 
 v0.0.7 was tagged but never released: its linux builds failed `make test`. v0.0.8 is v0.0.7 plus the fix below; everything under v0.0.7 ships here.

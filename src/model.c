@@ -11,8 +11,8 @@
 #include <string.h>
 
 /* One forward pass, two RoPE pairings; the file says which. */
-#define ROPE(v, hd, pos, th) \
-	(c->rope_norm ? rope_norm((v), (hd), (pos), (th)) : rope_neox((v), (hd), (pos), (th)))
+#define ROPE(v, hd, cs, sn) \
+	(c->rope_norm ? rope_norm((v), (hd), (cs), (sn)) : rope_neox((v), (hd), (cs), (sn)))
 
 static const mlf2_tensor *need(const hakm_model *m, const char *name) {
 	const mlf2_tensor *t = mlf2_find(m, name);
@@ -38,7 +38,7 @@ hakm_ctx *hakm_ctx_new(const char *path, int max_seq) {
 
 	const mlf2_header *h = &c->model.h;
 	if (h->arch >= MLF2_ARCH_COUNT || (h->flags & ~MLF2_FLAGS_KNOWN) || !h->n_heads ||
-	    !h->n_kv_heads || !h->head_dim || h->n_heads % h->n_kv_heads) {
+	    !h->n_kv_heads || !h->head_dim || h->head_dim > HAKM_MAX_HEAD_DIM || h->n_heads % h->n_kv_heads) {
 		fprintf(stderr, "hakm: unsupported model (arch %u, flags %#x, heads %u/%u, head_dim %u) — "
 		        "newer than this engine?\n", h->arch, h->flags, h->n_heads, h->n_kv_heads, h->head_dim);
 		mlf2_close(&c->model); free(c); return NULL;
@@ -173,17 +173,36 @@ static const float *fdata(const hakm_ctx *c, const mlf2_tensor *t) {
 }
 
 /* Per-head q/k norm (when the file has it), then RoPE, for one token's q and k. */
+/* q, k and v of n rows of xn in one pass over the pool */
+static void qkv(hakm_ctx *c, const layer_t *L, const float *xn, float *q, float *k, float *v, int n) {
+	float *outs[3] = { q, k, v };
+	const mlf2_tensor *ws[3] = { L->wq, L->wk, L->wv };
+	const float *bs[3] = { L->bq ? fdata(c, L->bq) : NULL, L->bk ? fdata(c, L->bk) : NULL, L->bv ? fdata(c, L->bv) : NULL };
+	int no[3] = { c->q_dim, c->kv_dim, c->kv_dim };
+	matmul_multi(3, outs, ws, bs, no, xn, &c->model, c->d_model, n, 0);
+}
+
+/* gate becomes silu(xn · gate) * (xn · up), n rows, one pass */
+static void swiglu(hakm_ctx *c, const layer_t *L, const float *xn, float *gate, float *up, int n) {
+	float *outs[2] = { gate, up };
+	const mlf2_tensor *ws[2] = { L->gate, L->up };
+	int no[2] = { c->ffn_dim, c->ffn_dim };
+	matmul_multi(2, outs, ws, NULL, no, xn, &c->model, c->d_model, n, 1);
+}
+
 static void qk_rope(const hakm_ctx *c, const layer_t *L, float *q, float *k, int pos) {
 	int hd = c->head_dim;
 	const float *qn = L->q_norm ? fdata(c, L->q_norm) : NULL;
 	const float *kn = L->k_norm ? fdata(c, L->k_norm) : NULL;
+	float cs[HAKM_MAX_HEAD_DIM / 2], sn[HAKM_MAX_HEAD_DIM / 2];
+	rope_angles(cs, sn, hd, pos, c->rope_theta);
 	for (int h = 0; h < c->n_heads; h++) {
 		if (qn) rmsnorm(q + h * hd, q + h * hd, qn, hd, c->rms_eps);
-		ROPE(q + h * hd, hd, pos, c->rope_theta);
+		ROPE(q + h * hd, hd, cs, sn);
 	}
 	for (int h = 0; h < c->n_kv_heads; h++) {
 		if (kn) rmsnorm(k + h * hd, k + h * hd, kn, hd, c->rms_eps);
-		ROPE(k + h * hd, hd, pos, c->rope_theta);
+		ROPE(k + h * hd, hd, cs, sn);
 	}
 }
 
@@ -246,6 +265,15 @@ static inline void kv_axpy(float w, const hakm_kv_t *v, float *out, int n) {
 }
 #endif
 
+/* k and v of every kv head at one position into the cache */
+static void kv_put(hakm_ctx *c, int l, int pos, const float *k, const float *v) {
+	int hd = c->head_dim;
+	for (int h = 0; h < c->n_kv_heads; h++) {
+		kv_store(c->k_cache + hakm_kv_off(c, l, h) + (size_t)pos * hd, k + h * hd, hd);
+		kv_store(c->v_cache + hakm_kv_off(c, l, h) + (size_t)pos * hd, v + h * hd, hd);
+	}
+}
+
 /* ── threaded attention ──
  * One GQA attention pass for token-row range [b0,b1) of a batch (each row has
  * its own scores slice in bgate, so rows are independent), or for head range
@@ -259,38 +287,181 @@ typedef struct {
 	int pos0;         /* batch: position of row 0; decode: token position */
 	const float *q;   /* decode: q vector */
 	float *att, *scores; /* decode: output + this job's scores slice */
+	int step;         /* batch: rows b0, b0 + step, ... below b1 */
 } att_job;
 
 static void att_heads(hakm_ctx *c, int l, int pos, const float *q,
                       int h0, int h1, float *att, float *scores) {
-	int hd = c->head_dim, KV = c->kv_dim;
+	int hd = c->head_dim;
 	int gsize = c->n_heads / c->n_kv_heads;
 	float scale = 1.0f / sqrtf((float)hd);
 	for (int h = h0; h < h1; h++) {
-		int kvh = h / gsize;
+		const hakm_kv_t *kh = c->k_cache + hakm_kv_off(c, l, h / gsize);
+		const hakm_kv_t *vh = c->v_cache + hakm_kv_off(c, l, h / gsize);
 		const float *q_h = q + h * hd;
-		for (int s = 0; s <= pos; s++) {
-			const hakm_kv_t *k_s = c->k_cache + ((size_t)l * c->max_seq + s) * KV + kvh * hd;
-			scores[s] = kv_dot(q_h, k_s, hd) * scale;
-		}
-		softmax(scores, pos + 1);
+		for (int s = 0; s <= pos; s++)
+			scores[s] = kv_dot(q_h, kh + (size_t)s * hd, hd) * scale;
+		softmax_fast(scores, pos + 1);
 		float *out_h = att + h * hd;
-		for (int s = 0; s <= pos; s++) {
-			const hakm_kv_t *v_s = c->v_cache + ((size_t)l * c->max_seq + s) * KV + kvh * hd;
-			kv_axpy(scores[s], v_s, out_h, hd);
-		}
+		for (int s = 0; s <= pos; s++)
+			kv_axpy(scores[s], vh + (size_t)s * hd, out_h, hd);
 	}
 }
 
+/* rows of a batch an attention group takes, keys a block */
+#define ATT_R  8
+#define ATT_BS 32
+
+/* floats of batch attention scratch a thread gets: a score row per query of a
+   group, then a block of keys or values in f32 */
+static size_t att_scratch(const hakm_ctx *c) {
+	return (size_t)ATT_R * (c->n_heads / c->n_kv_heads) * c->max_seq + (size_t)ATT_BS * c->head_dim;
+}
+
+#if defined(HAKM_KV_F16) && defined(__F16C__) && defined(__FMA__)
+#define HAKM_ATTG 1
+/* eight sums reduced at once, each in kv_dot's order ((a0 + a4) + (a1 + a5))
+   + ((a2 + a6) + (a3 + a7)): lane j of the result is a[j]'s total */
+static inline __m256 att_hsum8(const __m256 a[8]) {
+	__m256 c04 = _mm256_add_ps(_mm256_permute2f128_ps(a[0], a[4], 0x20), _mm256_permute2f128_ps(a[0], a[4], 0x31));
+	__m256 c15 = _mm256_add_ps(_mm256_permute2f128_ps(a[1], a[5], 0x20), _mm256_permute2f128_ps(a[1], a[5], 0x31));
+	__m256 c26 = _mm256_add_ps(_mm256_permute2f128_ps(a[2], a[6], 0x20), _mm256_permute2f128_ps(a[2], a[6], 0x31));
+	__m256 c37 = _mm256_add_ps(_mm256_permute2f128_ps(a[3], a[7], 0x20), _mm256_permute2f128_ps(a[3], a[7], 0x31));
+	return _mm256_hadd_ps(_mm256_hadd_ps(c04, c15), _mm256_hadd_ps(c26, c37));
+}
+
+/* keys or values s0 .. s0 + nb - 1 of a head, widened to f32 (exactly), and
+   zero rows up to the next four */
+static inline void att_widen(float *blk, const hakm_kv_t *src, int s0, int nb, int hd) {
+	const hakm_kv_t *p = src + (size_t)s0 * hd;
+	for (int i = 0; i < nb * hd; i += 8)
+		_mm256_storeu_ps(blk + i, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(p + i))));
+	for (int i = nb * hd; i < ((nb + 3) & ~3) * hd; i++) blk[i] = 0.0f;
+}
+
+/* the values of keys [0, ea) and [0, eb) of a block added into two output
+   rows, nv vectors of them from d: one value load feeds both, each element in
+   kv_axpy's order */
+static inline __attribute__((always_inline))
+void att_av2(int nv, const float *blk, int hd, int d, const float *wa, const float *wb,
+             int ea, int eb, float *oa, float *ob) {
+	__m256 x[4], y[4];
+	for (int j = 0; j < nv; j++) { x[j] = _mm256_loadu_ps(oa + d + 8 * j); y[j] = _mm256_loadu_ps(ob + d + 8 * j); }
+	int e = ea < eb ? ea : eb, s = 0;
+	for (; s < e; s++) {
+		const float *v = blk + (size_t)s * hd + d;
+		__m256 p = _mm256_set1_ps(wa[s]), r = _mm256_set1_ps(wb[s]);
+		for (int j = 0; j < nv; j++) {
+			__m256 vv = _mm256_loadu_ps(v + 8 * j);
+			x[j] = _mm256_fmadd_ps(p, vv, x[j]);
+			y[j] = _mm256_fmadd_ps(r, vv, y[j]);
+		}
+	}
+	for (int t = s; t < ea; t++) {
+		__m256 p = _mm256_set1_ps(wa[t]);
+		for (int j = 0; j < nv; j++) x[j] = _mm256_fmadd_ps(p, _mm256_loadu_ps(blk + (size_t)t * hd + d + 8 * j), x[j]);
+	}
+	for (int t = s; t < eb; t++) {
+		__m256 r = _mm256_set1_ps(wb[t]);
+		for (int j = 0; j < nv; j++) y[j] = _mm256_fmadd_ps(r, _mm256_loadu_ps(blk + (size_t)t * hd + d + 8 * j), y[j]);
+	}
+	for (int j = 0; j < nv; j++) { _mm256_storeu_ps(oa + d + 8 * j, x[j]); _mm256_storeu_ps(ob + d + 8 * j, y[j]); }
+}
+
+/* rows pos .. pos + ATT_R - 1 of a batch against kv head kvh: every query of
+   the group's heads on every row (query i is row i / gs, head kvh * gs + i % gs)
+   reads each key and value once, from a block widened to f32 that stays in L1.
+   Scores go to sc (a row of max_seq floats a query), outputs are added into
+   att (rows Q apart). Every score and output element comes out in att_heads'
+   order, so the result is the same to the bit */
+static void att_group(hakm_ctx *c, int l, int kvh, int pos, const float *q, float *att,
+                      float *sc, float *blk) {
+	int hd = c->head_dim, Q = c->q_dim, S = c->max_seq, gs = c->n_heads / c->n_kv_heads;
+	int M = ATT_R * gs, n = pos + ATT_R;   /* keys 0 .. the last row's own */
+	const __m256 vscale = _mm256_set1_ps(1.0f / sqrtf((float)hd));
+	const hakm_kv_t *kh = c->k_cache + hakm_kv_off(c, l, kvh), *vh = c->v_cache + hakm_kv_off(c, l, kvh);
+#define QROW(i) (q + (size_t)((i) / gs) * Q + (size_t)(kvh * gs + (i) % gs) * hd)
+#define OROW(i) (att + (size_t)((i) / gs) * Q + (size_t)(kvh * gs + (i) % gs) * hd)
+	for (int s0 = 0; s0 < n; s0 += ATT_BS) {
+		int nb = n - s0 < ATT_BS ? n - s0 : ATT_BS;
+		att_widen(blk, kh, s0, nb, hd);
+		for (int i = 0; i < M; i += 2) {
+			const float *qa = QROW(i), *qb = QROW(i + 1);
+			float *sa = sc + (size_t)i * S + s0, *sb = sa + S;
+			for (int s = 0; s < nb; s += 4) {
+				const float *k0 = blk + (size_t)s * hd;
+				__m256 a[8];
+				for (int j = 0; j < 8; j++) a[j] = _mm256_setzero_ps();
+				for (int d = 0; d < hd; d += 8) {
+					__m256 x = _mm256_loadu_ps(qa + d), y = _mm256_loadu_ps(qb + d);
+					for (int j = 0; j < 4; j++) {
+						__m256 kv = _mm256_loadu_ps(k0 + (size_t)j * hd + d);
+						a[j]     = _mm256_fmadd_ps(kv, x, a[j]);
+						a[j + 4] = _mm256_fmadd_ps(kv, y, a[j + 4]);
+					}
+				}
+				__m256 r = _mm256_mul_ps(att_hsum8(a), vscale);
+				if (s + 4 <= nb) {
+					_mm_storeu_ps(sa + s, _mm256_castps256_ps128(r));
+					_mm_storeu_ps(sb + s, _mm256_extractf128_ps(r, 1));
+				} else {
+					float t[8];
+					_mm256_storeu_ps(t, r);
+					for (int j = 0; s + j < nb; j++) { sa[s + j] = t[j]; sb[s + j] = t[4 + j]; }
+				}
+			}
+		}
+	}
+	for (int i = 0; i < M; i++) softmax_fast(sc + (size_t)i * S, pos + i / gs + 1);
+	for (int s0 = 0; s0 < n; s0 += ATT_BS) {
+		int nb = n - s0 < ATT_BS ? n - s0 : ATT_BS;
+		att_widen(blk, vh, s0, nb, hd);
+		for (int i = 0; i < M; i += 2) {
+			/* query i sees keys up to pos + its row: how many of this block */
+			int ea = pos + i / gs + 1 - s0, eb = pos + (i + 1) / gs + 1 - s0;
+			ea = ea < 0 ? 0 : ea > nb ? nb : ea;
+			eb = eb < 0 ? 0 : eb > nb ? nb : eb;
+			const float *wa = sc + (size_t)i * S + s0, *wb = wa + S;
+			float *oa = OROW(i), *ob = OROW(i + 1);
+			int d = 0;
+			for (; d + 32 <= hd; d += 32) att_av2(4, blk, hd, d, wa, wb, ea, eb, oa, ob);
+			switch ((hd - d) / 8) {
+			case 3: att_av2(3, blk, hd, d, wa, wb, ea, eb, oa, ob); break;
+			case 2: att_av2(2, blk, hd, d, wa, wb, ea, eb, oa, ob); break;
+			case 1: att_av2(1, blk, hd, d, wa, wb, ea, eb, oa, ob); break;
+			}
+		}
+	}
+#undef QROW
+#undef OROW
+}
+#endif
+
+/* batch attention: groups of ATT_R rows (rows one by one without HAKM_ATTG,
+   and for the tail of a batch), every step-th group from b0, rows below b1,
+   in job b0's slice of the scratch */
 static void att_batch_run(void *arg) {
 	att_job *j = (att_job *)arg;
 	hakm_ctx *c = j->c;
 	int Q = c->q_dim;
-	for (int b = j->b0; b < j->b1; b++) {
-		float *att = c->batt + (size_t)b * Q;
-		memset(att, 0, Q * sizeof(float));
-		att_heads(c, j->l, j->pos0 + b, c->bq + (size_t)b * Q,
-		          0, c->n_heads, att, c->bscores + (size_t)b * c->max_seq);
+	float *sc = c->bscores + (size_t)j->b0 * att_scratch(c);
+	for (int g = j->b0; g * ATT_R < j->b1; g += j->step) {
+		int b = g * ATT_R;
+#ifdef HAKM_ATTG
+		if (b + ATT_R <= j->b1) {
+			int gs = c->n_heads / c->n_kv_heads;
+			float *blk = sc + (size_t)ATT_R * gs * c->max_seq;
+			memset(c->batt + (size_t)b * Q, 0, ATT_R * (size_t)Q * sizeof(float));
+			for (int kvh = 0; kvh < c->n_kv_heads; kvh++)
+				att_group(c, j->l, kvh, j->pos0 + b, c->bq + (size_t)b * Q, c->batt + (size_t)b * Q, sc, blk);
+			continue;
+		}
+#endif
+		for (int e = b + ATT_R < j->b1 ? b + ATT_R : j->b1; b < e; b++) {
+			float *att = c->batt + (size_t)b * Q;
+			memset(att, 0, Q * sizeof(float));
+			att_heads(c, j->l, j->pos0 + b, c->bq + (size_t)b * Q, 0, c->n_heads, att, sc);
+		}
 	}
 }
 
@@ -322,7 +493,7 @@ static void moe_ffn(hakm_ctx *c, const layer_t *L, int n, const float *xn, float
 		const mlf2_tensor *const *X = L->ex + 3 * e;
 		matmul_batch(c->bgate, c->bxg, &c->model, X[0], NULL, F, D, m);
 		matmul_batch(c->bup,   c->bxg, &c->model, X[1], NULL, F, D, m);
-		for (size_t i = 0; i < (size_t)m * F; i++) c->bgate[i] = silu_f(c->bgate[i]) * c->bup[i];
+		for (int i = 0; i < m; i++) silu_mul(c->bgate + (size_t)i * F, c->bup + (size_t)i * F, F);
 		matmul_batch(c->bo, c->bgate, &c->model, X[2], NULL, D, F, m);
 		for (int j = 0; j < m; j++) {
 			float *y = xb + (size_t)c->bidx[j] * D, g = c->bgg[j];
@@ -334,7 +505,7 @@ static void moe_ffn(hakm_ctx *c, const layer_t *L, int n, const float *xn, float
 
 const float *hakm_forward(hakm_ctx *c, int token) {
 	int D = c->d_model, Q = c->q_dim, H = c->n_heads;
-	int KV = c->kv_dim, F = c->ffn_dim, pos = c->pos;
+	int F = c->ffn_dim, pos = c->pos;
 
 	/* 1. embedding lookup */
 	deq_row(&c->model, c->tok_embd, token, D, c->xb);
@@ -345,17 +516,14 @@ const float *hakm_forward(hakm_ctx *c, int token) {
 		/* 2a. attention rmsnorm */
 		rmsnorm(c->xn, c->xb, fdata(c, L->attn_norm), D, c->rms_eps);
 
-		/* 2b. QKV projections (+bias) */
-		matmul(c->q, c->xn, &c->model, L->wq, L->bq ? fdata(c, L->bq) : NULL, Q,  D);
-		matmul(c->k, c->xn, &c->model, L->wk, L->bk ? fdata(c, L->bk) : NULL, KV, D);
-		matmul(c->v, c->xn, &c->model, L->wv, L->bv ? fdata(c, L->bv) : NULL, KV, D);
+		/* 2b. QKV projections (+bias), one pass */
+		qkv(c, L, c->xn, c->q, c->k, c->v, 1);
 
 		/* 2c. q/k norm + rope on each head of q and k */
 		qk_rope(c, L, c->q, c->k, pos);
 
 		/* 2d. write k,v into cache at this position */
-		kv_store(c->k_cache + ((size_t)l * c->max_seq + pos) * KV, c->k, KV);
-		kv_store(c->v_cache + ((size_t)l * c->max_seq + pos) * KV, c->v, KV);
+		kv_put(c, l, pos, c->k, c->v);
 
 		/* 2e. GQA attention over positions 0..pos — threaded over heads once
 		   the context is deep enough to beat the pool dispatch (~tens of µs) */
@@ -369,7 +537,7 @@ const float *hakm_forward(hakm_ctx *c, int token) {
 				if (h1 > H) h1 = H;
 				if (h0 >= h1) break;
 				aj[nj] = (att_job){ c, l, 0, 0, h0, h1, pos, c->q, c->att_out,
-				                    c->att_scores + (size_t)nj * c->max_seq };
+				                    c->att_scores + (size_t)nj * c->max_seq, 0 };
 				nj++;
 			}
 			hakm_parallel(att_decode_run, aj, sizeof(att_job), nj);
@@ -392,9 +560,7 @@ const float *hakm_forward(hakm_ctx *c, int token) {
 
 		/* 2i. SwiGLU (the shared expert in a moe file, when it has one) */
 		if (L->gate) {
-			matmul(c->gate_buf, c->xn, &c->model, L->gate, NULL, F, D);
-			matmul(c->up_buf,   c->xn, &c->model, L->up,   NULL, F, D);
-			for (int i = 0; i < F; i++) c->gate_buf[i] = silu_f(c->gate_buf[i]) * c->up_buf[i];
+			swiglu(c, L, c->xn, c->gate_buf, c->up_buf, 1);
 			matmul(c->xn, c->gate_buf, &c->model, L->down, NULL, D, F);
 			for (int i = 0; i < D; i++) c->xb[i] += c->xn[i];
 		}
@@ -424,7 +590,7 @@ static int batch_scratch(hakm_ctx *c, int cap) {
 	c->batt = malloc((size_t)cap * Q  * sizeof(float));
 	c->bgate = malloc((size_t)cap * F * sizeof(float));
 	c->bup   = malloc((size_t)cap * F * sizeof(float));
-	c->bscores = malloc((size_t)cap * c->max_seq * sizeof(float));
+	c->bscores = malloc((size_t)hakm_nthreads() * att_scratch(c) * sizeof(float));
 	if (!c->bxb || !c->bxn || !c->bq || !c->bk || !c->bv ||
 	    !c->batt || !c->bgate || !c->bup || !c->bscores) { c->batch_cap = 0; return -1; }
 	if (c->n_experts) {
@@ -444,9 +610,55 @@ static int batch_scratch(hakm_ctx *c, int cap) {
 
 /* The layers of a batched pass: leaves the final hidden state of each of the n
    tokens in bxb and their k/v in the cache. Does not move c->pos. */
+/* the per-row steps of a batched layer, dealt across the worker pool like the
+   matmuls: each row is the same arithmetic as before, only on another thread */
+enum { ROW_ATT_NORM, ROW_ROPE, ROW_RESID_NORM, ROW_RESID };
+typedef struct { hakm_ctx *c; const layer_t *L; int op, l, pos0, n, b0, b1; } row_job;
+
+static void row_run(void *arg) {
+	row_job *j = (row_job *)arg;
+	hakm_ctx *c = j->c;
+	const layer_t *L = j->L;
+	int D = c->d_model, Q = c->q_dim, KV = c->kv_dim;
+	for (int b = j->b0; b < j->b1; b++) {
+		float *xb = c->bxb + (size_t)b * D, *xn = c->bxn + (size_t)b * D;
+		switch (j->op) {
+		case ROW_ATT_NORM:
+			rmsnorm(xn, xb, fdata(c, L->attn_norm), D, c->rms_eps);
+			break;
+		case ROW_ROPE: {
+			float *qb = c->bq + (size_t)b * Q, *kb = c->bk + (size_t)b * KV;
+			qk_rope(c, L, qb, kb, j->pos0 + b);
+			kv_put(c, j->l, j->pos0 + b, kb, c->bv + (size_t)b * KV);
+			break;
+		}
+		case ROW_RESID_NORM:
+			for (int i = 0; i < D; i++) xb[i] += xn[i];
+			rmsnorm(xn, xb, fdata(c, L->ffn_norm), D, c->rms_eps);
+			break;
+		case ROW_RESID:
+			for (int i = 0; i < D; i++) xb[i] += xn[i];
+			break;
+		}
+	}
+}
+
+static void rows_par(hakm_ctx *c, const layer_t *L, int op, int l, int pos0, int n) {
+	int T = hakm_nthreads();
+	if (T > n) T = n;
+	row_job jb[16];
+	int per = (n + T - 1) / T, nj = 0;
+	for (int t = 0; t < T; t++) {
+		int b0 = t * per, b1 = b0 + per < n ? b0 + per : n;
+		if (b0 >= b1) break;
+		jb[nj++] = (row_job){ c, L, op, l, pos0, n, b0, b1 };
+	}
+	hakm_parallel(row_run, jb, sizeof *jb, nj);
+}
+
 static void batch_layers(hakm_ctx *c, const int *toks, int n) {
 	int D = c->d_model, Q = c->q_dim;
-	int KV = c->kv_dim, F = c->ffn_dim, pos0 = c->pos;
+	int F = c->ffn_dim, pos0 = c->pos;
 
 	/* 1. embedding lookup, all n tokens */
 	for (int b = 0; b < n; b++)
@@ -456,64 +668,40 @@ static void batch_layers(hakm_ctx *c, const int *toks, int n) {
 		layer_t *L = &c->layers[l];
 
 		/* 2a. attention rmsnorm */
-		for (int b = 0; b < n; b++)
-			rmsnorm(c->bxn + (size_t)b * D, c->bxb + (size_t)b * D,
-			        fdata(c, L->attn_norm), D, c->rms_eps);
+		rows_par(c, L, ROW_ATT_NORM, l, pos0, n);
 
-		/* 2b. QKV projections (+bias), batched */
-		matmul_batch(c->bq, c->bxn, &c->model, L->wq, L->bq ? fdata(c, L->bq) : NULL, Q,  D, n);
-		matmul_batch(c->bk, c->bxn, &c->model, L->wk, L->bk ? fdata(c, L->bk) : NULL, KV, D, n);
-		matmul_batch(c->bv, c->bxn, &c->model, L->wv, L->bv ? fdata(c, L->bv) : NULL, KV, D, n);
+		/* 2b. QKV projections (+bias), batched, one pass */
+		qkv(c, L, c->bxn, c->bq, c->bk, c->bv, n);
 
 		/* 2c. q/k norm + rope, 2d. cache write, per token */
-		for (int b = 0; b < n; b++) {
-			float *qb = c->bq + (size_t)b * Q, *kb = c->bk + (size_t)b * KV;
-			qk_rope(c, L, qb, kb, pos0 + b);
-			kv_store(c->k_cache + ((size_t)l * c->max_seq + pos0 + b) * KV, kb, KV);
-			kv_store(c->v_cache + ((size_t)l * c->max_seq + pos0 + b) * KV, c->bv + (size_t)b * KV, KV);
-		}
+		rows_par(c, L, ROW_ROPE, l, pos0, n);
 
 		/* 2e. GQA attention — token b attends 0..pos0+b (causal; all batch k/v
 		   already in cache, the loop bound is the mask). Rows are independent
-		   (scores live per-row in bgate) → chunked across the worker pool. */
+		   (scores live per-row in bgate) → dealt across the worker pool, every
+		   T-th row to a job: a later row costs more, so contiguous chunks left
+		   the last job with most of the work */
 		{
 			int T = hakm_nthreads();
 			if (T > n) T = n;
 			att_job aj[16];
-			int per = (n + T - 1) / T, nj = 0;
-			for (int t = 0; t < T; t++) {
-				int b0 = t * per, b1 = b0 + per;
-				if (b1 > n) b1 = n;
-				if (b0 >= b1) break;
-				aj[nj++] = (att_job){ c, l, b0, b1, 0, 0, pos0, NULL, NULL, NULL };
-			}
-			hakm_parallel(att_batch_run, aj, sizeof(att_job), nj);
+			for (int t = 0; t < T; t++)
+				aj[t] = (att_job){ c, l, t, n, 0, 0, pos0, NULL, NULL, NULL, T };
+			hakm_parallel(att_batch_run, aj, sizeof(att_job), T);
 		}
 
-		/* 2f. output proj, residual */
+		/* 2f. output proj, residual, 2g. ffn rmsnorm */
 		matmul_batch(c->bxn, c->batt, &c->model, L->wo, NULL, D, Q, n);
-		for (int b = 0; b < n; b++)
-			for (int i = 0; i < D; i++) c->bxb[(size_t)b * D + i] += c->bxn[(size_t)b * D + i];
-
-		/* 2g. ffn rmsnorm */
-		for (int b = 0; b < n; b++)
-			rmsnorm(c->bxn + (size_t)b * D, c->bxb + (size_t)b * D,
-			        fdata(c, L->ffn_norm), D, c->rms_eps);
+		rows_par(c, L, ROW_RESID_NORM, l, pos0, n);
 
 		/* 2h. routed experts, before the dense ffn (it overwrites bxn and bgate) */
 		if (c->n_experts) moe_ffn(c, L, n, c->bxn, c->bxb);
 
 		/* 2i. SwiGLU, batched (the shared expert in a moe file, when it has one) */
 		if (!L->gate) continue;
-		matmul_batch(c->bgate, c->bxn, &c->model, L->gate, NULL, F, D, n);
-		matmul_batch(c->bup,   c->bxn, &c->model, L->up,   NULL, F, D, n);
-		for (int b = 0; b < n; b++) {
-			float *g = c->bgate + (size_t)b * F, *u = c->bup + (size_t)b * F;
-			for (int i = 0; i < F; i++) g[i] = silu_f(g[i]) * u[i];
-		}
+		swiglu(c, L, c->bxn, c->bgate, c->bup, n);
 		matmul_batch(c->bxn, c->bgate, &c->model, L->down, NULL, D, F, n);
-		for (int b = 0; b < n; b++)
-			for (int i = 0; i < D; i++) c->bxb[(size_t)b * D + i] += c->bxn[(size_t)b * D + i];
+		rows_par(c, L, ROW_RESID, l, pos0, n);
 	}
 
 }

@@ -75,3 +75,25 @@ float q6k_vec_dot(const void *w_row, int n_in, const int8_t *xq, const float *xs
 
 /* Q8_0 row · int8 activation: int8×int8 per 32-block, one scale each side. */
 float q8_0_vec_dot(const void *w_row, int n_in, const int8_t *xq, const float *xs);
+
+/* Four Q8_0 rows (rb bytes apart) · two activations (xq n_in apart, xs n_in/32
+ * apart) at once, out[row*2 + act]: each weight block is loaded once for both
+ * activations and each activation block once for the four rows. Every pair
+ * sums in q8_0_vec_dot's order, so each result is the same to the bit.
+ * Returns 0 where there is no such kernel (no AVX2+FMA): use q8_0_vec_dot. */
+int q8_0_dot_4x2(const void *w, size_t rb, int n_in, const int8_t *xq,
+                 const float *xs, float out[8]);
+
+/* Q4_K for batches: q4k_pack8 packs eight rows (rb bytes apart) into pack
+ * (q4k_pack8_size bytes; 0 = no such kernel here, use q4k_vec_dot), then
+ * q4k_dot_pack8 dots them with na (1..4) activations (xq n_in apart, xs and
+ * axs n_in/32 apart), out[a*8 + row]. The same dot as q4k_vec_dot up to float
+ * rounding (sums per sub-block, not across lanes). */
+size_t q4k_pack8_size(int n_in);
+int q4k_pack8(const void *rows, size_t rb, int n_in, void *pack);
+void q4k_dot_pack8(const void *pack, int n_in, int na, const int8_t *xq,
+                   const float *xs, const float *axs, float *out);
+/* the same for Q6_K (no min term, so no axs) */
+size_t q6k_pack8_size(int n_in);
+int q6k_pack8(const void *rows, size_t rb, int n_in, void *pack);
+void q6k_dot_pack8(const void *pack, int n_in, int na, const int8_t *xq, const float *xs, float *out);

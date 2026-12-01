@@ -36,7 +36,10 @@ typedef struct hakm_ctx {
 	int n_experts, n_used;      /* routed experts per layer and top-k; 0 = dense */
 
 	int max_seq, pos;            /* KV cache capacity + next write position */
-	hakm_kv_t *k_cache, *v_cache; /* [n_layers * max_seq * kv_dim] each */
+	/* [n_layers][n_kv_heads][max_seq][head_dim] each: a head's positions are one
+	   contiguous run (hakm_kv_off), so a pass over it streams instead of
+	   striding past the other heads */
+	hakm_kv_t *k_cache, *v_cache;
 
 	/* scratch (single allocation) */
 	float *xb, *xn, *q, *k, *v, *att_out, *gate_buf, *up_buf, *deq, *logits;
@@ -44,9 +47,10 @@ typedef struct hakm_ctx {
 	/* batch-prefill scratch: B-row versions of the above, lazily sized by
 	 * hakm_forward_batch (batch_cap rows). NULL until first batched call. */
 	float *bxb, *bxn, *bq, *bk, *bv, *batt, *bgate, *bup;
-	/* Attention scores are indexed by POSITION (0..pos), so this is sized by
-	   max_seq — not by ffn_dim like the gate/up buffers beside it. Sharing
-	   bgate here overflowed the heap on any model whose ffn_dim < ctx. */
+	/* batch attention scratch, a slice per thread (hakm_att_scratch floats):
+	   score rows indexed by POSITION (0..pos), so sized by max_seq, never by
+	   ffn_dim (sharing bgate overflowed the heap on any model whose ffn_dim <
+	   ctx), and a block of keys or values widened to f32 */
 	float *bscores;
 	/* moe rows (sized with the batch scratch, cap >= 1 so decode has them too):
 	   router scores [cap*E], one expert's gathered input and output [cap*D],
@@ -60,6 +64,11 @@ typedef struct hakm_ctx {
 	 * (nthreads × max_seq floats) */
 	float *att_scores;
 } hakm_ctx;
+
+/* where kv head h of layer l starts in k_cache and v_cache */
+static inline size_t hakm_kv_off(const hakm_ctx *c, int l, int h) {
+	return ((size_t)l * c->n_kv_heads + h) * c->max_seq * c->head_dim;
+}
 
 /* Build a context. max_seq caps the KV cache (context window). */
 hakm_ctx *hakm_ctx_new(const char *mlf2_path, int max_seq);

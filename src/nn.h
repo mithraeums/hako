@@ -17,12 +17,22 @@ void topk_gates(const float *z, int E, int k, int *sel, float *gate);
 /* SiLU(x) = x * sigmoid(x). */
 float silu_f(float x);
 
+/* inference's softmax: softmax with a vector exp (within about an ulp of
+ * expf) where the cpu has one. topk_gates and the trainer keep softmax */
+void softmax_fast(float *x, int n);
+/* g[i] = silu(g[i]) * u[i] over n, by softmax_fast's exp */
+void silu_mul(float *g, const float *u, int n);
+
+/* cos and sin of every pair's angle at position pos (head_dim / 2 of each),
+ * shared by every head at that position. theta = rope_theta. */
+void rope_angles(float *cs, float *sn, int head_dim, int pos, float theta);
 /* GPT-NeoX rope (rotate halves) applied in place to one head's vector of
- * length head_dim, at sequence position `pos`. theta = rope_theta. */
-void rope_neox(float *vec, int head_dim, int pos, float theta);
+ * length head_dim, by rope_angles' table for its position. */
+void rope_neox(float *vec, int head_dim, const float *cs, const float *sn);
 /* llama-style: adjacent pairs (2i, 2i+1). GGUF llama weights are permuted for
    this pairing, so a neox rotation on them is silently wrong, not a crash. */
-void rope_norm(float *vec, int head_dim, int pos, float theta);
+void rope_norm(float *vec, int head_dim, const float *cs, const float *sn);
+#define HAKM_MAX_HEAD_DIM 512   /* rope tables live on the stack */
 
 /*
  * out[n_out] = W @ x[n_in], where W is the MLF2 tensor `w` (row-major,
@@ -39,6 +49,14 @@ void matmul(float *out, const float *x,
 void matmul_batch(float *out, const float *x,
                   const hakm_model *m, const mlf2_tensor *w,
                   const float *bias, int n_out, int n_in, int B);
+
+/* Up to three matmuls of the same x in one pass over the pool (q, k and v; gate
+ * and up), the activations quantized once: out[k] = x · ws[k] (+ biases[k],
+ * which may be NULL, as may any entry). silu: n is 2 with equal n_outs, and
+ * outs[0] becomes silu(outs[0]) * outs[1] (SwiGLU). Each result is what
+ * matmul_batch gives it alone, to the bit. */
+void matmul_multi(int n, float *const *outs, const mlf2_tensor *const *ws, const float *const *biases,
+                  const int *n_outs, const float *x, const hakm_model *m, int n_in, int B, int silu);
 
 /* Dequantize a single row r (length n_in) of tensor `w` into out[n_in].
  * Used for embedding lookup. */

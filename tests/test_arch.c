@@ -305,6 +305,10 @@ int main(void) {
 		hakm_reset(c);
 		lg = hakm_forward_batch(c, toks, n);
 		ck(lg && maxdiff(lg, ref, V) < 1e-3f, "batched prefill matches the reference");
+		/* the batch runs rows four at a time through attention (att_heads4
+		   where the KV cache is f16 on x86) and decode one: the same sums in
+		   the same order, so the same logits to the bit */
+		ck(lg && !memcmp(lg, seq, sizeof seq), "batched prefill gives decode's logits to the bit");
 		double want = ref_nll(toks, n, 2);
 		hakm_reset(c);
 		double got = hakm_score_batch(c, toks, n, 2);

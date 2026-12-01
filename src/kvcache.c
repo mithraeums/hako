@@ -12,7 +12,7 @@
 #include <unistd.h>
 
 #define KVC_MAGIC   "HKVC"
-#define KVC_VERSION 1u
+#define KVC_VERSION 2u   /* 2: head-major rows, the live cache's layout */
 
 /* Fixed-width, little-endian on every box the engine ships to. Not packed:
    the fields are laid out so there is no padding to begin with. */
@@ -154,15 +154,16 @@ int kvc_load(hakm_ctx *c, const char *model_path, const int *toks, int n) {
 	          && memcmp(stored, toks, (size_t)n * sizeof(int)) == 0;
 	free(stored);
 
-	/* Layer-major rows straight into the strided live cache. Any short read
+	/* Each head's rows straight into its run of the live cache. Any short read
 	   leaves the cache partly written, so nothing is trusted until the whole
 	   file landed: pos stays 0 on failure and the prefill overwrites it all. */
-	size_t row = (size_t)c->kv_dim * sizeof(hakm_kv_t);
-	size_t span = (size_t)n * row;
+	size_t span = (size_t)n * c->head_dim * sizeof(hakm_kv_t);
 	for (int l = 0; ok && l < c->n_layers; l++)
-		ok = fread(c->k_cache + (size_t)l * c->max_seq * c->kv_dim, 1, span, f) == span;
+		for (int h = 0; ok && h < c->n_kv_heads; h++)
+			ok = fread(c->k_cache + hakm_kv_off(c, l, h), 1, span, f) == span;
 	for (int l = 0; ok && l < c->n_layers; l++)
-		ok = fread(c->v_cache + (size_t)l * c->max_seq * c->kv_dim, 1, span, f) == span;
+		for (int h = 0; ok && h < c->n_kv_heads; h++)
+			ok = fread(c->v_cache + hakm_kv_off(c, l, h), 1, span, f) == span;
 	fclose(f);
 	if (!ok) { c->pos = 0; return 0; }
 	c->pos = n;
@@ -183,11 +184,13 @@ int kvc_save(const hakm_ctx *c, const char *model_path, const int *toks, int n) 
 
 	int ok = fwrite(&h, sizeof(h), 1, f) == 1
 	      && fwrite(toks, sizeof(int), (size_t)n, f) == (size_t)n;
-	size_t span = (size_t)n * c->kv_dim * sizeof(hakm_kv_t);
+	size_t span = (size_t)n * c->head_dim * sizeof(hakm_kv_t);
 	for (int l = 0; ok && l < c->n_layers; l++)
-		ok = fwrite(c->k_cache + (size_t)l * c->max_seq * c->kv_dim, 1, span, f) == span;
+		for (int h = 0; ok && h < c->n_kv_heads; h++)
+			ok = fwrite(c->k_cache + hakm_kv_off(c, l, h), 1, span, f) == span;
 	for (int l = 0; ok && l < c->n_layers; l++)
-		ok = fwrite(c->v_cache + (size_t)l * c->max_seq * c->kv_dim, 1, span, f) == span;
+		for (int h = 0; ok && h < c->n_kv_heads; h++)
+			ok = fwrite(c->v_cache + hakm_kv_off(c, l, h), 1, span, f) == span;
 	ok = (fclose(f) == 0) && ok;
 	/* Whole file or nothing: readers only ever see the renamed result. */
 	if (!ok || rename(tmp, path) != 0) { unlink(tmp); return -1; }

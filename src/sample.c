@@ -70,7 +70,7 @@ int sample_token(sampler *s, float *logits, int n) {
 	}
 
 	for (int i = 0; i < n; i++) logits[i] /= s->temp;
-	softmax(logits, n);                    /* logits now probs */
+	softmax_fast(logits, n);               /* logits now probs */
 
 	/* candidate set: full vocab unless top-k limits it */
 	int k = (s->top_k > 0 && s->top_k < n) ? s->top_k : n;

@@ -32,6 +32,93 @@ void softmax(float *x, int n) {
 
 float silu_f(float x) { return x / (1.0f + expf(-x)); }
 
+/* e^x on eight lanes within an ulp or so of expf: Cephes' minimax on
+   r = x - n ln2 (|r| <= ln2 / 2, ln2 in two parts so n ln2 is exact), then
+   2^n added into the exponent. x is clamped to [-87, 88] so 2^n stays in
+   range: e^-87 is 1.6e-38, nothing beside a softmax's 1, and silu past 88 is
+   x to the last bit either way */
+#if defined(__AVX2__) && defined(__FMA__)
+#include <immintrin.h>
+#define NN_VEXP 1
+static inline __m256 exp8(__m256 x) {
+	x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.0f)), _mm256_set1_ps(88.0f));
+	__m256 n = _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.44269504088896341f)),
+	                           _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+	__m256 r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0.693359375f), x);
+	r = _mm256_fnmadd_ps(n, _mm256_set1_ps(-2.12194440e-4f), r);
+	__m256 p = _mm256_set1_ps(1.9875691500e-4f);
+	p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
+	p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+	p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+	p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+	p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+	p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+	return _mm256_castsi256_ps(_mm256_add_epi32(_mm256_castps_si256(p),
+	                                            _mm256_slli_epi32(_mm256_cvtps_epi32(n), 23)));
+}
+/* lanes below k on, for a tail of k < 8 */
+static inline __m256i lanes_below(int k) {
+	return _mm256_cmpgt_epi32(_mm256_set1_epi32(k), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+}
+#endif
+
+void softmax_fast(float *x, int n) {
+#ifdef NN_VEXP
+	int n8 = n & ~7, i;
+	float mx = x[0];
+	if (n8) {
+		__m256 m = _mm256_loadu_ps(x);
+		for (i = 8; i < n8; i += 8) m = _mm256_max_ps(m, _mm256_loadu_ps(x + i));
+		float t[8];
+		_mm256_storeu_ps(t, m);
+		for (int k = 0; k < 8; k++) if (t[k] > mx) mx = t[k];
+	}
+	for (i = n8; i < n; i++) if (x[i] > mx) mx = x[i];
+	const __m256 vm = _mm256_set1_ps(mx);
+	__m256 acc = _mm256_setzero_ps();
+	for (i = 0; i < n8; i += 8) {
+		__m256 e = exp8(_mm256_sub_ps(_mm256_loadu_ps(x + i), vm));
+		_mm256_storeu_ps(x + i, e);
+		acc = _mm256_add_ps(acc, e);
+	}
+	__m256i mk = lanes_below(n - n8);
+	if (n8 < n) {   /* the tail through the same exp, the lanes past it zero */
+		__m256 e = exp8(_mm256_sub_ps(_mm256_maskload_ps(x + n8, mk), vm));
+		e = _mm256_and_ps(e, _mm256_castsi256_ps(mk));
+		_mm256_maskstore_ps(x + n8, mk, e);
+		acc = _mm256_add_ps(acc, e);
+	}
+	__m128 h = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
+	h = _mm_add_ps(h, _mm_movehl_ps(h, h));
+	h = _mm_add_ss(h, _mm_shuffle_ps(h, h, 1));
+	const __m256 inv = _mm256_set1_ps(1.0f / _mm_cvtss_f32(h));
+	for (i = 0; i < n8; i += 8) _mm256_storeu_ps(x + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), inv));
+	if (n8 < n) _mm256_maskstore_ps(x + n8, mk, _mm256_mul_ps(_mm256_maskload_ps(x + n8, mk), inv));
+#else
+	softmax(x, n);
+#endif
+}
+
+void silu_mul(float *g, const float *u, int n) {
+#ifdef NN_VEXP
+	const __m256 one = _mm256_set1_ps(1.0f), neg = _mm256_set1_ps(-0.0f);
+	int i = 0;
+	for (; i + 8 <= n; i += 8) {
+		__m256 x = _mm256_loadu_ps(g + i);
+		__m256 s = _mm256_div_ps(x, _mm256_add_ps(one, exp8(_mm256_xor_ps(x, neg))));
+		_mm256_storeu_ps(g + i, _mm256_mul_ps(s, _mm256_loadu_ps(u + i)));
+	}
+	if (i < n) {
+		__m256i mk = lanes_below(n - i);
+		__m256 x = _mm256_maskload_ps(g + i, mk);
+		__m256 s = _mm256_div_ps(x, _mm256_add_ps(one, exp8(_mm256_xor_ps(x, neg))));
+		_mm256_maskstore_ps(g + i, mk, _mm256_mul_ps(s, _mm256_maskload_ps(u + i, mk)));
+	}
+#else
+	for (int i = 0; i < n; i++) g[i] = silu_f(g[i]) * u[i];
+#endif
+}
+
 /* k passes of argmax over the unpicked: k is at most 8, so this beats a sort.
    strict > keeps the lower index on a tie */
 void topk_gates(const float *z, int E, int k, int *sel, float *gate) {
@@ -48,24 +135,32 @@ void topk_gates(const float *z, int E, int k, int *sel, float *gate) {
 	softmax(gate, k);
 }
 
-/* NeoX rope: rotate (vec[i], vec[i + hd/2]) pairs. Matches llama.cpp qwen2. */
-void rope_neox(float *vec, int head_dim, int pos, float theta) {
-	int half = head_dim / 2;
-	for (int i = 0; i < half; i++) {
+/* the angles of one position, for every head at it: pair k turns by
+   pos * theta^(-2k/hd) in both pairings, so one table serves q and k of every
+   head (each head worked them out again, ~4,600 libm calls a layer) */
+void rope_angles(float *cs, float *sn, int head_dim, int pos, float theta) {
+	for (int i = 0; i < head_dim / 2; i++) {
 		float freq = powf(theta, -((float)(2 * i) / (float)head_dim));
 		float ang  = (float)pos * freq;
-		float c = cosf(ang), s = sinf(ang);
+		cs[i] = cosf(ang);
+		sn[i] = sinf(ang);
+	}
+}
+
+/* NeoX rope: rotate (vec[i], vec[i + hd/2]) pairs. Matches llama.cpp qwen2. */
+void rope_neox(float *vec, int head_dim, const float *cs, const float *sn) {
+	int half = head_dim / 2;
+	for (int i = 0; i < half; i++) {
+		float c = cs[i], s = sn[i];
 		float a = vec[i], b = vec[i + half];
 		vec[i]        = a * c - b * s;
 		vec[i + half] = a * s + b * c;
 	}
 }
 
-void rope_norm(float *vec, int head_dim, int pos, float theta) {
+void rope_norm(float *vec, int head_dim, const float *cs, const float *sn) {
 	for (int i = 0; i < head_dim; i += 2) {
-		float freq = powf(theta, -((float)i / (float)head_dim));
-		float ang  = (float)pos * freq;
-		float c = cosf(ang), s = sinf(ang);
+		float c = cs[i / 2], s = sn[i / 2];
 		float a = vec[i], b = vec[i + 1];
 		vec[i]     = a * c - b * s;
 		vec[i + 1] = a * s + b * c;
@@ -89,29 +184,84 @@ typedef struct {
 	int B, n_out;                        /* batch rows in x/out; out row stride */
 } mm_job;
 
+/* Activations a pass over the weight rows: their int8 rows (n_in bytes each)
+   stay in a core's L2 while every weight row of the thread's range is dotted
+   with them. All B at once re-read the whole batch from L3 for each row. */
+static int mm_chunk(int n_in) {
+	int nb = (128 << 10) / n_in;
+	return nb < 4 ? 4 : nb > 64 ? 64 : nb;
+}
+
 static void mm_worker(void *arg) {
 	mm_job *j = (mm_job *)arg;
 	const unsigned char *base = (const unsigned char *)mlf2_data(j->m, j->w);
 
 	/* Q4_K fast path: integer dot against pre-quantized activation, no per-row
 	   float dequant of the weight matrix. The b-loop sits INSIDE the row loop on
-	   purpose: one weight row (~1.1 KB at d_model 2048) is read from RAM once and
-	   dotted against all B activations while hot in L1 — this is what makes
-	   batched prefill faster than B separate GEMVs. */
+	   purpose: one weight row (~1.1 KB at d_model 2048) is read once a chunk and
+	   dotted against the chunk's activations while hot in L1, and the chunk's
+	   activations stay in L2 across the rows (mm_chunk). */
 	if (j->type == MLF2_TYPE_Q4_K || j->type == MLF2_TYPE_Q6_K || j->type == MLF2_TYPE_Q8_0) {
 		int xsn = j->n_in / 32;
 		int q6 = (j->type == MLF2_TYPE_Q6_K), q8 = (j->type == MLF2_TYPE_Q8_0);
-		for (int r = j->r0; r < j->r1; r++) {
-			const unsigned char *row = base + (size_t)r * j->rb;
-			for (int b = 0; b < j->B; b++) {
-				const int8_t *xqb = j->xq + (size_t)b * j->n_in;
-				const float  *xsb = j->xs + (size_t)b * xsn;
-				const float  *axb = j->axs + (size_t)b * xsn;
-				float acc = q8 ? q8_0_vec_dot(row, j->n_in, xqb, xsb)
-				          : q6 ? q6k_vec_dot(row, j->n_in, xqb, xsb)
-				               : q4k_vec_dot(row, j->n_in, xqb, xsb, axb);
-				float *o = j->out + (size_t)b * j->n_out;
-				o[r] = j->bias ? acc + j->bias[r] : acc;
+		int nb = mm_chunk(j->n_in), rstart = j->r0;
+		/* Q4_K and Q6_K batches: eight rows packed once, then every activation
+		   four at a time (q4k_pack8, q6k_pack8); rows past the last eight go by
+		   the loops below */
+		int q4 = j->type == MLF2_TYPE_Q4_K;
+		size_t psz = j->B < 4 ? 0 : q4 ? q4k_pack8_size(j->n_in) : q6 ? q6k_pack8_size(j->n_in) : 0;
+		void *pk = psz ? malloc(psz) : NULL;
+		if (pk) {
+			float t[32];
+			for (; rstart + 8 <= j->r1; rstart += 8) {
+				if (q4) q4k_pack8(base + (size_t)rstart * j->rb, j->rb, j->n_in, pk);
+				else    q6k_pack8(base + (size_t)rstart * j->rb, j->rb, j->n_in, pk);
+				for (int b = 0; b < j->B; b += 4) {
+					int na = j->B - b < 4 ? j->B - b : 4;
+					if (q4) q4k_dot_pack8(pk, j->n_in, na, j->xq + (size_t)b * j->n_in,
+					                      j->xs + (size_t)b * xsn, j->axs + (size_t)b * xsn, t);
+					else    q6k_dot_pack8(pk, j->n_in, na, j->xq + (size_t)b * j->n_in, j->xs + (size_t)b * xsn, t);
+					for (int a = 0; a < na; a++) {
+						float *o = j->out + (size_t)(b + a) * j->n_out + rstart;
+						for (int k = 0; k < 8; k++) o[k] = j->bias ? t[a * 8 + k] + j->bias[rstart + k] : t[a * 8 + k];
+					}
+				}
+			}
+			free(pk);
+		}
+		for (int b0 = 0; b0 < j->B; b0 += nb) {
+			int b1 = b0 + nb < j->B ? b0 + nb : j->B;
+			int r = rstart;
+			/* Q8_0 four rows by two activations at a time, the rest one by one */
+			float t[8];
+			for (; q8 && b1 - b0 >= 2 && r + 4 <= j->r1; r += 4) {
+				const unsigned char *row = base + (size_t)r * j->rb;
+				int b = b0;
+				for (; b + 2 <= b1 && q8_0_dot_4x2(row, j->rb, j->n_in, j->xq + (size_t)b * j->n_in, j->xs + (size_t)b * xsn, t); b += 2)
+					for (int k = 0; k < 8; k++) {
+						int rr = r + k / 2;
+						float *o = j->out + (size_t)(b + k % 2) * j->n_out;
+						o[rr] = j->bias ? t[k] + j->bias[rr] : t[k];
+					}
+				for (; b < b1; b++)
+					for (int k = 0; k < 4; k++) {
+						float acc = q8_0_vec_dot(row + (size_t)k * j->rb, j->n_in, j->xq + (size_t)b * j->n_in, j->xs + (size_t)b * xsn);
+						float *o = j->out + (size_t)b * j->n_out;
+						o[r + k] = j->bias ? acc + j->bias[r + k] : acc;
+					}
+			}
+			for (; r < j->r1; r++) {
+				const unsigned char *row = base + (size_t)r * j->rb;
+				for (int b = b0; b < b1; b++) {
+					const int8_t *xqb = j->xq + (size_t)b * j->n_in;
+					const float  *xsb = j->xs + (size_t)b * xsn;
+					const float  *axb = j->axs + (size_t)b * xsn;
+					float acc = q8 ? q8_0_vec_dot(row, j->n_in, xqb, xsb)
+					          : q6 ? q6k_vec_dot(row, j->n_in, xqb, xsb)
+					               : q4k_vec_dot(row, j->n_in, xqb, xsb, axb);
+					float *o = j->out + (size_t)b * j->n_out;
+					o[r] = j->bias ? acc + j->bias[r] : acc;
+				}
 			}
 		}
 		return;
@@ -149,19 +299,28 @@ int hakm_nthreads(void) {
 /* ── persistent thread pool ──
  * Per-token inference issues ~250 matmuls; spawning+joining threads each time
  * costs ~1000 pthread_create/join cycles per token. Instead spawn the workers
- * once and dispatch matmul chunks to them through a condvar barrier. Worker w
- * (1..T-1) runs jb[w]; the calling thread runs jb[0] itself, then waits for the
- * workers' completion counter. No mutex is held during the actual compute. */
+ * once and dispatch matmul chunks to them. Worker w (1..T-1) runs jb[w]; the
+ * calling thread runs jb[0] itself, then waits for the workers' completion
+ * counter. Both sides spin a short while before sleeping on a condvar: a
+ * decoded token is ~200 dispatches a few hundred microseconds apart, and a
+ * condvar wake for each left the workers waiting 40% of the time. A pool with
+ * nothing to do sleeps after POOL_SPIN pauses (well under a millisecond); on
+ * the i3, 4096 decoded 34 tok/s against 32 for none and 34 for 16384. */
+#define POOL_SPIN 4096
+
 typedef struct {
 	pthread_mutex_t lock;
-	pthread_cond_t  go;      /* signalled when a new batch is ready */
-	pthread_cond_t  done;    /* signalled as each worker finishes */
+	pthread_cond_t  go;      /* a new batch is ready, for workers asleep */
+	pthread_cond_t  done;    /* the last worker finished, for a caller asleep */
 	void  (*fn)(void *);     /* job runner for this batch */
 	void   *jobs;            /* job array base; jb[1..njobs] go to workers */
 	size_t  jsize;           /* size of one job element */
 	int     njobs;           /* number of worker jobs this batch (excludes jb[0]) */
-	uint64_t gen;            /* batch generation; workers wake when it changes */
-	int     remaining;       /* worker jobs still running this batch */
+	uint64_t gen;            /* batch generation, atomic; workers start when it changes */
+	int     remaining;       /* workers yet to finish this batch, atomic */
+	int     nw;              /* workers spawned */
+	int     sleepers;        /* workers asleep on go (under lock) */
+	int     waiting;         /* the caller asleep on done (under lock) */
 	int     started;         /* pool spawned? */
 	int     shutdown;
 	pthread_t th[MM_MAXT];
@@ -169,31 +328,52 @@ typedef struct {
 
 static mm_pool POOL = { PTHREAD_MUTEX_INITIALIZER,
                         PTHREAD_COND_INITIALIZER, PTHREAD_COND_INITIALIZER,
-                        NULL, NULL, 0, 0, 0, 0, 0, 0, {0} };
+                        NULL, NULL, 0, 0, 0, 0, 0, 0, 0, 0, 0, {0} };
+
+static inline void cpu_relax(void) {
+#if defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#elif defined(__aarch64__)
+	__asm__ __volatile__("yield");
+#endif
+}
 
 static void *mm_pool_worker(void *arg) {
 	long id = (long)arg;          /* 1..T-1 */
 	uint64_t seen = 0;
 	for (;;) {
-		pthread_mutex_lock(&POOL.lock);
-		while (POOL.gen == seen && !POOL.shutdown)
-			pthread_cond_wait(&POOL.go, &POOL.lock);
-		if (POOL.shutdown) { pthread_mutex_unlock(&POOL.lock); return NULL; }
-		seen = POOL.gen;
-		int mine = (id <= POOL.njobs);
-		pthread_mutex_unlock(&POOL.lock);
+		uint64_t g;
+		int spins = 0;
+		while ((g = __atomic_load_n(&POOL.gen, __ATOMIC_ACQUIRE)) == seen) {
+			if (++spins < POOL_SPIN) { cpu_relax(); continue; }
+			pthread_mutex_lock(&POOL.lock);
+			POOL.sleepers++;
+			while (__atomic_load_n(&POOL.gen, __ATOMIC_ACQUIRE) == seen && !POOL.shutdown)
+				pthread_cond_wait(&POOL.go, &POOL.lock);
+			POOL.sleepers--;
+			int stop = POOL.shutdown;
+			pthread_mutex_unlock(&POOL.lock);
+			if (stop) return NULL;
+			spins = 0;
+		}
+		seen = g;
+		/* the batch was published before gen moved (release), and stays put
+		   until every worker counts off below, those with no job too: a worker
+		   a batch behind must never read the next one's jobs for this one */
+		if (id <= POOL.njobs) POOL.fn((char *)POOL.jobs + (size_t)id * POOL.jsize);
 
-		if (mine) POOL.fn((char *)POOL.jobs + (size_t)id * POOL.jsize);   /* compute outside the lock */
-
-		pthread_mutex_lock(&POOL.lock);
-		if (mine && --POOL.remaining == 0) pthread_cond_signal(&POOL.done);
-		pthread_mutex_unlock(&POOL.lock);
+		if (__atomic_sub_fetch(&POOL.remaining, 1, __ATOMIC_ACQ_REL) == 0) {
+			pthread_mutex_lock(&POOL.lock);
+			if (POOL.waiting) pthread_cond_signal(&POOL.done);
+			pthread_mutex_unlock(&POOL.lock);
+		}
 	}
 }
 
 static void mm_pool_start(int T) {
 	if (POOL.started) return;
 	POOL.started = 1;
+	POOL.nw = T - 1;
 	for (long t = 1; t < T; t++)
 		pthread_create(&POOL.th[t], NULL, mm_pool_worker, (void *)t);
 }
@@ -205,61 +385,154 @@ void hakm_parallel(void (*fn)(void *), void *jobs, size_t jsize, int njobs_total
 	mm_pool_start(hakm_nthreads());
 	int nw = njobs_total - 1;     /* worker jobs (jobs[1..nw]) */
 
-	pthread_mutex_lock(&POOL.lock);
 	POOL.fn = fn;
 	POOL.jobs = jobs;
 	POOL.jsize = jsize;
 	POOL.njobs = nw;
-	POOL.remaining = nw;
-	POOL.gen++;
-	pthread_cond_broadcast(&POOL.go);
+	__atomic_store_n(&POOL.remaining, POOL.nw, __ATOMIC_RELAXED);
+	__atomic_add_fetch(&POOL.gen, 1, __ATOMIC_RELEASE);
+	/* a worker past its spin checks gen again under the lock before it sleeps,
+	   so one that missed the store above is asleep by the time this runs */
+	pthread_mutex_lock(&POOL.lock);
+	if (POOL.sleepers) pthread_cond_broadcast(&POOL.go);
 	pthread_mutex_unlock(&POOL.lock);
 
 	fn(jobs);                     /* caller does chunk 0 */
 
-	pthread_mutex_lock(&POOL.lock);
-	while (POOL.remaining > 0) pthread_cond_wait(&POOL.done, &POOL.lock);
-	pthread_mutex_unlock(&POOL.lock);
+	int spins = 0;
+	while (__atomic_load_n(&POOL.remaining, __ATOMIC_ACQUIRE) > 0) {
+		if (++spins < POOL_SPIN) { cpu_relax(); continue; }
+		pthread_mutex_lock(&POOL.lock);
+		POOL.waiting = 1;
+		while (__atomic_load_n(&POOL.remaining, __ATOMIC_ACQUIRE) > 0)
+			pthread_cond_wait(&POOL.done, &POOL.lock);
+		POOL.waiting = 0;
+		pthread_mutex_unlock(&POOL.lock);
+	}
+}
+
+typedef struct { const float *x; int8_t *xq; float *xs, *axs; int n_in, b0, b1; } q_job;
+
+static void q_worker(void *arg) {
+	q_job *j = (q_job *)arg;
+	int n = j->n_in;
+	for (int b = j->b0; b < j->b1; b++)
+		quantize_row_q8_32(j->x + (size_t)b * n, n, j->xq + (size_t)b * n,
+		                   j->xs + (size_t)b * (n / 32), j->axs + (size_t)b * (n / 32));
+}
+
+/* one tensor's rows in a thread's share of a matmul_multi */
+typedef struct { const mlf2_tensor *w; const float *bias; float *out; int r0, r1, n_out; } mm_seg;
+typedef struct { mm_job base; int nseg, silu; mm_seg seg[3]; } mm_multi_job;
+
+static void mm_multi_worker(void *arg) {
+	mm_multi_job *mj = (mm_multi_job *)arg;
+	for (int k = 0; k < mj->nseg; k++) {
+		const mm_seg *sg = &mj->seg[k];
+		if (sg->r0 >= sg->r1) continue;
+		mm_job j = mj->base;
+		j.w = sg->w; j.bias = sg->bias; j.out = sg->out;
+		j.r0 = sg->r0; j.r1 = sg->r1; j.n_out = sg->n_out;
+		j.type = (int)sg->w->type; j.rb = quant_row_bytes(j.type, j.n_in);
+		mm_worker(&j);
+	}
+	if (mj->silu) {   /* the thread's own rows of both, once both are done */
+		const mm_seg *g = &mj->seg[0], *u = &mj->seg[1];
+		for (int b = 0; b < mj->base.B; b++) {
+			float *gr = g->out + (size_t)b * g->n_out;
+			const float *ur = u->out + (size_t)b * u->n_out;
+			silu_mul(gr + g->r0, ur + g->r0, g->r1 - g->r0);
+		}
+	}
+}
+
+static int mm_quantized(int type) {
+	return type == MLF2_TYPE_Q4_K || type == MLF2_TYPE_Q6_K || type == MLF2_TYPE_Q8_0;
+}
+
+/* the int8 activations, kept between calls: the pool is one per process and
+   never nested, so one caller at a time uses them */
+static int8_t *MM_XQ; static float *MM_XS, *MM_AXS; static size_t MM_XCAP;
+
+static void mm_cpu(int n, float *const *outs, const mlf2_tensor *const *ws, const float *const *biases,
+                   const int *n_outs, const float *x, const hakm_model *m, int n_in, int B, int silu) {
+	int T = hakm_nthreads(), most = 0, quant = 0;
+	for (int k = 0; k < n; k++) {
+		if (n_outs[k] > most) most = n_outs[k];
+		quant |= mm_quantized((int)ws[k]->type);
+	}
+	if (most < T) T = 1;
+
+	/* For the k-quant fast paths, quantize all B activation rows once and
+	   share them across all output rows, tensors and threads (read-only). n_in
+	   is always a multiple of 32. */
+	const int8_t *xqp = NULL; const float *xsp = NULL, *axsp = NULL;
+	if (quant) {
+		size_t need = (size_t)B * n_in;
+		if (need > MM_XCAP) {
+			free(MM_XQ); free(MM_XS); free(MM_AXS);
+			MM_XQ = malloc(need);
+			MM_XS = malloc(need / 32 * sizeof(float));
+			MM_AXS = malloc(need / 32 * sizeof(float));
+			MM_XCAP = MM_XQ && MM_XS && MM_AXS ? need : 0;
+			if (!MM_XCAP) return;
+		}
+		/* each row on its own, so the rows go across the pool when there are many */
+		int TQ = B >= 8 ? hakm_nthreads() : 1;
+		q_job qj[MM_MAXT];
+		int qper = (B + TQ - 1) / TQ, nq = 0;
+		for (int t = 0; t < TQ; t++) {
+			int b0 = t * qper, b1 = b0 + qper < B ? b0 + qper : B;
+			if (b0 >= b1) break;
+			qj[nq++] = (q_job){ x, MM_XQ, MM_XS, MM_AXS, n_in, b0, b1 };
+		}
+		hakm_parallel(q_worker, qj, sizeof(q_job), nq);
+		xqp = MM_XQ; xsp = MM_XS; axsp = MM_AXS;
+	}
+
+	mm_multi_job jb[MM_MAXT];
+	int nt = 0;
+	for (int t = 0; t < T; t++) {
+		mm_multi_job *mj = &jb[nt];
+		mj->base = (mm_job){ m, NULL, x, NULL, NULL, xqp, xsp, axsp, 0, 0, n_in, 0, 0, B, 0 };
+		mj->nseg = n; mj->silu = silu;
+		int any = 0;
+		for (int k = 0; k < n; k++) {
+			int per = (n_outs[k] + T - 1) / T, r0 = t * per, r1 = r0 + per;
+			if (r1 > n_outs[k]) r1 = n_outs[k];
+			if (r0 > r1) r0 = r1;
+			mj->seg[k] = (mm_seg){ ws[k], biases ? biases[k] : NULL, outs[k], r0, r1, n_outs[k] };
+			any |= r0 < r1;
+		}
+		if (any) nt++;
+	}
+	hakm_parallel(mm_multi_worker, jb, sizeof(mm_multi_job), nt);
+}
+
+void matmul_multi(int n, float *const *outs, const mlf2_tensor *const *ws, const float *const *biases,
+                  const int *n_outs, const float *x, const hakm_model *m, int n_in, int B, int silu) {
+#ifdef HAKM_GPU
+	int cpu[3], nc = 0;
+	for (int k = 0; k < n; k++)
+		if (gpu_matmul(outs[k], x, m, ws[k], biases ? biases[k] : NULL, n_outs[k], n_in, B) != 0) cpu[nc++] = k;
+	if (nc < n) {   /* some went to the GPU: the rest one by one, SwiGLU after */
+		for (int i = 0; i < nc; i++) {
+			int k = cpu[i];
+			mm_cpu(1, &outs[k], &ws[k], biases ? &biases[k] : NULL, &n_outs[k], x, m, n_in, B, 0);
+		}
+		if (silu)
+			for (int b = 0; b < B; b++)
+				silu_mul(outs[0] + (size_t)b * n_outs[0], outs[1] + (size_t)b * n_outs[0], n_outs[0]);
+		return;
+	}
+#endif
+	mm_cpu(n, outs, ws, biases, n_outs, x, m, n_in, B, silu);
 }
 
 void matmul_batch(float *out, const float *x,
                   const hakm_model *m, const mlf2_tensor *w,
                   const float *bias, int n_out, int n_in, int B) {
-#ifdef HAKM_GPU
-	if (gpu_matmul(out, x, m, w, bias, n_out, n_in, B) == 0) return;
-#endif
-	int T = hakm_nthreads();
-	if (n_out < T) T = 1;
-	size_t rb = quant_row_bytes((int)w->type, n_in);
-
-	/* For the k-quant fast paths, quantize all B activation rows once and
-	   share them across all output rows / threads (read-only). n_in is always
-	   a multiple of 32. */
-	const int8_t *xqp = NULL; const float *xsp = NULL; const float *axsp = NULL;
-	int8_t *xq = NULL; float *xs = NULL; float *axs = NULL;
-	if ((int)w->type == MLF2_TYPE_Q4_K || (int)w->type == MLF2_TYPE_Q6_K || (int)w->type == MLF2_TYPE_Q8_0) {
-		/* heap-sized to n_in (multiple of 32) so it scales past the 3B; a fixed
-		   stack buffer overflowed on the 7B's ffn_dim (18944). */
-		xq  = malloc((size_t)B * n_in);
-		xs  = malloc((size_t)B * (n_in / 32) * sizeof(float));
-		axs = malloc((size_t)B * (n_in / 32) * sizeof(float));
-		for (int b = 0; b < B; b++)
-			quantize_row_q8_32(x + (size_t)b * n_in, n_in,
-			                   xq + (size_t)b * n_in, xs + (size_t)b * (n_in / 32),
-			                   axs + (size_t)b * (n_in / 32));
-		xqp = xq; xsp = xs; axsp = axs;
-	}
-
-	mm_job jb[MM_MAXT];
-	int per = (n_out + T - 1) / T, nt = 0;
-	for (int t = 0; t < T; t++) {
-		int r0 = t * per, r1 = r0 + per;
-		if (r1 > n_out) r1 = n_out;
-		if (r0 >= r1) break;
-		jb[nt++] = (mm_job){ m, w, x, bias, out, xqp, xsp, axsp, r0, r1, n_in, (int)w->type, rb, B, n_out };
-	}
-	hakm_parallel(mm_worker, jb, sizeof(mm_job), nt);
-	free(xq); free(xs); free(axs);
+	matmul_multi(1, &out, &w, &bias, &n_out, x, m, n_in, B, 0);
 }
 
 void matmul(float *out, const float *x,

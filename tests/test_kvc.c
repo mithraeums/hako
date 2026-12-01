@@ -15,9 +15,12 @@ static int fails = 0;
 #define CK(cond, msg) do { if (cond) printf("  ok   %s\n", msg); \
 	else { printf("  FAIL %s\n", msg); fails++; } } while (0)
 
+/* two kv heads, so a head's run sits max_seq rows from the next: a load into
+   another max_seq must move each head, not only each layer */
 static hakm_ctx *ctx_new(int n_layers, int kv_dim, int max_seq) {
 	hakm_ctx *c = calloc(1, sizeof(*c));
 	c->n_layers = n_layers; c->kv_dim = kv_dim; c->max_seq = max_seq;
+	c->n_kv_heads = 2; c->head_dim = kv_dim / 2;
 	c->k_cache = calloc((size_t)n_layers * max_seq * kv_dim, sizeof(hakm_kv_t));
 	c->v_cache = calloc((size_t)n_layers * max_seq * kv_dim, sizeof(hakm_kv_t));
 	return c;
@@ -26,22 +29,25 @@ static void ctx_free(hakm_ctx *c) { free(c->k_cache); free(c->v_cache); free(c);
 
 static void fill(hakm_ctx *c, int n, unsigned seed) {
 	for (int l = 0; l < c->n_layers; l++)
-		for (int s = 0; s < n; s++)
-			for (int d = 0; d < c->kv_dim; d++) {
-				size_t i = ((size_t)l * c->max_seq + s) * c->kv_dim + d;
-				c->k_cache[i] = (hakm_kv_t)(seed + i * 7 + 1);
-				c->v_cache[i] = (hakm_kv_t)(seed + i * 13 + 2);
-			}
+		for (int h = 0; h < c->n_kv_heads; h++)
+			for (int s = 0; s < n; s++)
+				for (int d = 0; d < c->head_dim; d++) {
+					size_t i = hakm_kv_off(c, l, h) + (size_t)s * c->head_dim + d;
+					size_t v = (((size_t)l * n + s) * c->n_kv_heads + h) * c->head_dim + d;
+					c->k_cache[i] = (hakm_kv_t)(seed + v * 7 + 1);
+					c->v_cache[i] = (hakm_kv_t)(seed + v * 13 + 2);
+				}
 	c->pos = n;
 }
 
 static int same_prefix(const hakm_ctx *a, const hakm_ctx *b, int n) {
-	for (int l = 0; l < a->n_layers; l++) {
-		size_t off = (size_t)l * a->max_seq * a->kv_dim, off2 = (size_t)l * b->max_seq * b->kv_dim;
-		size_t span = (size_t)n * a->kv_dim * sizeof(hakm_kv_t);
-		if (memcmp(a->k_cache + off, b->k_cache + off2, span)) return 0;
-		if (memcmp(a->v_cache + off, b->v_cache + off2, span)) return 0;
-	}
+	for (int l = 0; l < a->n_layers; l++)
+		for (int h = 0; h < a->n_kv_heads; h++) {
+			size_t off = hakm_kv_off(a, l, h), off2 = hakm_kv_off(b, l, h);
+			size_t span = (size_t)n * a->head_dim * sizeof(hakm_kv_t);
+			if (memcmp(a->k_cache + off, b->k_cache + off2, span)) return 0;
+			if (memcmp(a->v_cache + off, b->v_cache + off2, span)) return 0;
+		}
 	return 1;
 }
 

@@ -9,10 +9,11 @@
  * ~/.hako/cache/kv/<key>.kvc and reads them back when the same model sees the
  * same prefix tokens again.
  *
- * File = header + prefix token ids + K rows + V rows (layer-major, n_prefix
- * rows of kv_dim each). Only the used rows are written, never the empty tail
- * of max_seq, and the file is independent of max_seq: it loads into any
- * context that has room for n_prefix.
+ * File = header + prefix token ids + K + V, each layer by layer and within a
+ * layer kv head by kv head, n_prefix rows of head_dim a head (version 2; the
+ * version 1 files, rows of kv_dim, are a miss). Only the used rows are
+ * written, never the empty tail of max_seq, and the file is independent of
+ * max_seq: it loads into any context that has room for n_prefix.
  *
  * The key names the model (size + mtime), the KV element type, the layout
  * (n_layers, kv_dim) and an FNV-1a hash of the prefix token ids. Everything in
