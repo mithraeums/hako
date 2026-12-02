@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "tmpdir.h"
 
 static int fails = 0;
 static void ck(int c, const char *w) { printf("  %s %s\n", c ? "ok  " : "FAIL", w); if (!c) fails++; }
@@ -285,7 +286,7 @@ static void moe_case(const char *p, const int *toks, int n, int shared, int used
 }
 
 int main(void) {
-	const char *p = "/tmp/hakm-test-arch.mlf2";
+	const char *p = tmp_path("hakm-test-arch.mlf2");
 	const int toks[] = { 3, 17, 5, 22, 9, 1, 14 };
 	const int n = (int)(sizeof toks / sizeof *toks);
 	float ref[V], seq[V];

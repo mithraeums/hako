@@ -26,6 +26,15 @@ ARCH    ?= $(ARCH_DEFAULT)
 # surface on both libcs; it is the standard companion to a strict -std=.
 CFLAGS  ?= -O3 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -ffast-math -pthread $(ARCH)
 LDLIBS  := -lm -lpthread
+# Windows (MinGW, as MSYS2 ships it): one static hakm.exe, 64-bit file offsets so
+# stat() sees a 4 GB model whole, and C99 printf. Asked of the compiler, as above.
+# The few calls Windows spells differently live in src/plat.h.
+PLAT_CFLAGS :=
+ifneq (,$(shell $(CC) -dM -E - </dev/null 2>/dev/null | grep -cw '_WIN32' | grep -v '^0$$'))
+  PLAT_CFLAGS := -D_FILE_OFFSET_BITS=64 -D__USE_MINGW_ANSI_STDIO=1
+  CFLAGS += $(PLAT_CFLAGS)
+  LDLIBS += -static
+endif
 
 SRC := src/loader.c src/quant.c src/nn.c src/model.c src/bpe.c src/sample.c src/kvcache.c src/models.c src/quantize.c
 # GPU=1: the matmuls on a GPU through OpenCL, loaded at run time (src/gpu.h).
@@ -56,7 +65,7 @@ TRAIN_SRC := src/train.c src/iloss.c src/nn.c src/quant.c src/loader.c src/bpe.c
 TRAIN_GPU := $(if $(filter 1,$(GPU)),src/gpu.c -DHAKM_GPU,)
 train: hakm-train
 hakm-train: cli/train.c $(TRAIN_SRC) $(wildcard src/*.h include/*.h)
-	$(CC) -O3 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -ffp-contract=fast -pthread $(ARCH) -o $@ cli/train.c $(TRAIN_SRC) $(TRAIN_GPU) $(LDLIBS)
+	$(CC) -O3 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -ffp-contract=fast -pthread $(PLAT_CFLAGS) $(ARCH) -o $@ cli/train.c $(TRAIN_SRC) $(TRAIN_GPU) $(LDLIBS)
 
 hakm: cli/main.c $(SRC)
 	@echo "hakm: ARCH=$(if $(ARCH),$(ARCH),none (portable baseline))"
@@ -74,7 +83,7 @@ $(LIBA): $(EMBED_OBJ)
 # and friends still work: each name is an alias for build/<name>.
 B := build
 TESTS := test_attn test_arch test_train test_iloss test_quantize test_kvc test_q8 test_load test_quant test_kdot test_api
-TCFLAGS = -O1 -g -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -pthread $(SAN)
+TCFLAGS = -O1 -g -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -pthread $(SAN) $(PLAT_CFLAGS)
 
 $(B):
 	@mkdir -p $(B)
@@ -160,7 +169,7 @@ test: $(B)/test_attn $(B)/test_arch $(B)/test_train $(B)/test_iloss $(B)/test_qu
 # INFINITY undefined under it (the fallback it guarded could be folded away)
 werror-check:
 	@for f in cli/main.c $(SRC); do $(CC) $(CFLAGS) -Werror -c $$f -o /dev/null || exit 1; done
-	@for f in cli/train.c src/train.c src/iloss.c; do $(CC) -O3 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror $(if $(filter 1,$(GPU)),-DHAKM_GPU,) -c $$f -o /dev/null || exit 1; done
+	@for f in cli/train.c src/train.c src/iloss.c; do $(CC) -O3 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -Werror $(PLAT_CFLAGS) $(if $(filter 1,$(GPU)),-DHAKM_GPU,) -c $$f -o /dev/null || exit 1; done
 	@echo "werror-check: hakm and hakm-train compile clean with the release flags"
 
 # convert an ollama/HF gguf into our native format

@@ -12,7 +12,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <pthread.h>
-#include <unistd.h>
+#include "plat.h"
 
 void rmsnorm(float *y, const float *x, const float *w, int n, float eps) {
 	float ss = 0.0f;
@@ -359,7 +359,7 @@ int hakm_nthreads(void) {
 	static int n = 0;
 	if (!n) {
 		const char *env = getenv("HAKM_THREADS");   /* perf knob; 0/unset = auto */
-		long c = (env && atoi(env) > 0) ? atoi(env) : sysconf(_SC_NPROCESSORS_ONLN);
+		long c = (env && atoi(env) > 0) ? atoi(env) : plat_ncpu();
 		n = c < 1 ? 1 : (c > MM_MAXT ? MM_MAXT : (int)c);
 	}
 	return n;
@@ -408,7 +408,7 @@ static inline void cpu_relax(void) {
 }
 
 static void *mm_pool_worker(void *arg) {
-	long id = (long)arg;          /* 1..T-1 */
+	intptr_t id = (intptr_t)arg;  /* 1..T-1 */
 	uint64_t seen = 0;
 	for (;;) {
 		uint64_t g;
@@ -443,7 +443,7 @@ static void mm_pool_start(int T) {
 	if (POOL.started) return;
 	POOL.started = 1;
 	POOL.nw = T - 1;
-	for (long t = 1; t < T; t++)
+	for (intptr_t t = 1; t < T; t++)
 		pthread_create(&POOL.th[t], NULL, mm_pool_worker, (void *)t);
 }
 

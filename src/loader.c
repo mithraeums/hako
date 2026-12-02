@@ -6,51 +6,31 @@
 #endif
 
 #include <errno.h>
-#include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "plat.h"
 
 int mlf2_open(const char *path, hakm_model *m) {
 	memset(m, 0, sizeof(*m));
 
-	int fd = open(path, O_RDONLY);
-	if (fd < 0) { perror("hakm: open"); return -1; }
-
-	struct stat st;
-	if (fstat(fd, &st) < 0) { perror("hakm: fstat"); close(fd); return -1; }
-	/* off_t is 64-bit even on 32-bit musl; size_t is not. Without this a 4.7GB
-	   model truncates to ~0.4GB, every header offset still validates because
-	   they all live in the first few MB, and the first tensor read past the
-	   mapping is a SIGBUS with no message. */
-	if (st.st_size < 0 || (uintmax_t)st.st_size > (uintmax_t)SIZE_MAX) {
-		fprintf(stderr, "hakm: model is %ju bytes — too large for a %zu-bit build\n",
-		        (uintmax_t)st.st_size, sizeof(size_t) * 8);
-		close(fd);
-		return -1;
-	}
-	size_t size = (size_t)st.st_size;
-
-	void *base = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
-	close(fd);
-	if (base == MAP_FAILED) { perror("hakm: mmap"); return -1; }
+	size_t size = 0;
+	void *base = plat_map(path, &size);
+	if (!base) return -1;
 
 	if (size < sizeof(mlf2_header)) {
 		fprintf(stderr, "hakm: file too small\n");
-		munmap(base, size); return -1;
+		plat_unmap(base, size); return -1;
 	}
 	memcpy(&m->h, base, sizeof(mlf2_header));
 
 	if (memcmp(m->h.magic, MLF2_MAGIC, 4) != 0) {
 		fprintf(stderr, "hakm: bad magic (not MLF2)\n");
-		munmap(base, size); return -1;
+		plat_unmap(base, size); return -1;
 	}
 	if (m->h.version != MLF2_VERSION) {
 		fprintf(stderr, "hakm: unsupported MLF2 version %u\n", m->h.version);
-		munmap(base, size); return -1;
+		plat_unmap(base, size); return -1;
 	}
 	/* 64-bit, overflow-safe: on a 32-bit build n_tensors * sizeof wrapped. */
 	uint64_t fsz = (uint64_t)size;
@@ -58,7 +38,7 @@ int mlf2_open(const char *path, hakm_model *m) {
 	if (m->h.tensors_off > fsz || dir_bytes > fsz - m->h.tensors_off ||
 	    m->h.data_off > fsz || m->h.tokenizer_off > fsz) {
 		fprintf(stderr, "hakm: corrupt offsets\n");
-		munmap(base, size); return -1;
+		plat_unmap(base, size); return -1;
 	}
 	/* Every tensor must lie inside the file. A download cut short keeps a
 	   perfectly valid header, and the first read past the end was a SIGSEGV
@@ -71,7 +51,7 @@ int mlf2_open(const char *path, hakm_model *m) {
 		    t->data_off > UINT64_MAX - m->h.data_off ||
 		    t->nbytes > UINT64_MAX - m->h.data_off - t->data_off) {
 			fprintf(stderr, "hakm: corrupt tensor directory (entry %u)\n", i);
-			munmap(base, size); return -1;
+			plat_unmap(base, size); return -1;
 		}
 		uint64_t end = m->h.data_off + t->data_off + t->nbytes;
 		if (end > need) need = end;
@@ -80,7 +60,7 @@ int mlf2_open(const char *path, hakm_model *m) {
 		fprintf(stderr, "hakm: model file is incomplete — %.0f of %.0f MB. "
 		        "The download was cut short: run `hakm pull <id>` again (it resumes).\n",
 		        fsz / 1048576.0, need / 1048576.0);
-		munmap(base, size); return -1;
+		plat_unmap(base, size); return -1;
 	}
 
 	m->map      = base;
@@ -93,9 +73,9 @@ int mlf2_open(const char *path, hakm_model *m) {
 
 void mlf2_close(hakm_model *m) {
 #ifdef HAKM_GPU
-	if (m->map && m->map != MAP_FAILED) gpu_forget(m->map, m->map_size);
+	if (m->map) gpu_forget(m->map, m->map_size);
 #endif
-	if (m->map && m->map != MAP_FAILED) munmap(m->map, m->map_size);
+	if (m->map) plat_unmap((void *)m->map, m->map_size);
 	m->map = NULL;
 }
 
@@ -116,12 +96,9 @@ size_t mlf2_prefault(const hakm_model *m) {
 	   byte per page so the mapping is resident even where the hint is a no-op.
 	   `volatile` keeps the read; a plain load here is dead code to the
 	   optimizer and the pages never arrive. */
-	/* posix_madvise, not madvise: the POSIX spelling is declared by every libc
-	   without extra feature macros, while plain madvise is a BSD extension
-	   that musl hides behind them. Same hint, one less thing to configure. */
-	(void)posix_madvise((void *)m->map, m->map_size, POSIX_MADV_WILLNEED);
+	plat_willneed(m->map, m->map_size);
 	const volatile unsigned char *p = m->map;
-	size_t step = (size_t)sysconf(_SC_PAGESIZE);
+	size_t step = plat_pagesize();
 	if (step == 0 || step > m->map_size) step = 4096;
 	unsigned char sink = 0;
 	for (size_t off = 0; off < m->map_size; off += step) sink ^= p[off];

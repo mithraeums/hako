@@ -22,10 +22,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
+#include "../src/plat.h"
 
 static double wall(void) {
 	struct timeval t; gettimeofday(&t, NULL);
@@ -46,7 +46,7 @@ static int wait_until(const char *hm) {
 	time_t at = mktime(&t);
 	if (at <= now) { t.tm_mday++; at = mktime(&t); }
 	fprintf(stderr, "waiting until %02d:%02d (%.0f min)\n", h, mi, difftime(at, now) / 60);
-	while (!stop && (now = time(NULL)) < at) sleep(at - now > 60 ? 60 : (unsigned)(at - now));
+	while (!stop && (now = time(NULL)) < at) plat_sleep_ms(at - now > 60 ? 60000u : (unsigned)(at - now) * 1000u);
 	return 0;
 }
 
@@ -135,7 +135,7 @@ int main(int argc, char **argv) {
 		else if (OPT("--eval-tokens")) eval_tokens = atoll(v);
 		else if (OPT("--save-every")) save_every = atoll(v);
 		else if (OPT("--log-every")) log_every = atoll(v);
-		else if (OPT("--threads")) setenv("HAKM_THREADS", v, 1);
+		else if (OPT("--threads")) plat_setenv("HAKM_THREADS", v);
 		else if (OPT("--nice")) niceness = atoi(v);
 		else if (OPT("--at")) at_time = v;
 		else { usage(); return 2; }
@@ -144,7 +144,7 @@ int main(int argc, char **argv) {
 	if (!data || !out || batch < 1 || accum < 1 || steps < 1) { usage(); return 2; }
 	if (min_lr < 0) min_lr = lr / 10;
 	if (log_every < 1) log_every = 1;
-	if (niceness > 0 && setpriority(PRIO_PROCESS, 0, niceness) != 0) perror("train: setpriority");
+	if (niceness > 0 && plat_nice(niceness) != 0) perror("train: setpriority");
 	signal(SIGINT, on_int);
 	if (at_time && wait_until(at_time) < 0) { fprintf(stderr, "train: --at wants HH:MM, got %s\n", at_time); return 2; }
 	if (stop) return 0;

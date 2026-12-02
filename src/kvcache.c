@@ -10,6 +10,7 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "plat.h"
 
 #define KVC_MAGIC   "HKVC"
 #define KVC_VERSION 2u   /* 2: head-major rows, the live cache's layout */
@@ -59,16 +60,16 @@ static int cache_dir(char *out, size_t cap) {
 	int n;
 	if (hh && *hh) n = snprintf(out, cap, "%s", hh);
 	else {
-		const char *home = getenv("HOME");
+		const char *home = plat_home();
 		if (!home || !*home) return -1;
 		n = snprintf(out, cap, "%s/.hako", home);
 	}
 	if (n < 0 || (size_t)n >= cap) return -1;
-	mkdir(out, 0700);
+	plat_mkdir(out, 0700);
 	size_t l = strlen(out);
 	if (l + 10 >= cap) return -1;
-	strcat(out, "/cache"); mkdir(out, 0700);
-	strcat(out, "/kv");    mkdir(out, 0700);
+	strcat(out, "/cache"); plat_mkdir(out, 0700);
+	strcat(out, "/kv");    plat_mkdir(out, 0700);
 	struct stat st;
 	return (stat(out, &st) == 0 && S_ISDIR(st.st_mode)) ? 0 : -1;
 }
@@ -193,7 +194,7 @@ int kvc_save(const hakm_ctx *c, const char *model_path, const int *toks, int n) 
 			ok = fwrite(c->v_cache + hakm_kv_off(c, l, h), 1, span, f) == span;
 	ok = (fclose(f) == 0) && ok;
 	/* Whole file or nothing: readers only ever see the renamed result. */
-	if (!ok || rename(tmp, path) != 0) { unlink(tmp); return -1; }
+	if (!ok || plat_rename(tmp, path) != 0) { unlink(tmp); return -1; }
 	kvc_evict(path);      /* keep the directory bounded; this entry is exempt */
 	return 0;
 }

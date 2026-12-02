@@ -5,11 +5,39 @@
  * no weights; runs under ASan from `make test_kvc`. */
 #include "../src/kvcache.h"
 
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "../src/plat.h"
+#include "tmpdir.h"
+
+#ifdef _WIN32
+#define setenv(k, v, o) plat_setenv(k, v)
+#define unsetenv(k) plat_unsetenv(k)
+#endif
+
+/* rm -rf, or with a suffix only the files in dir that end in it; no shell,
+   so Windows runs it too */
+static void rm_in(const char *dir, const char *suffix) {
+	DIR *d = opendir(dir);
+	if (!d) return;
+	struct dirent *e;
+	char p[1024];
+	while ((e = readdir(d))) {
+		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+		size_t n = strlen(e->d_name), s = suffix ? strlen(suffix) : 0;
+		if (suffix && (n < s || strcmp(e->d_name + n - s, suffix))) continue;
+		snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+		struct stat st;
+		if (stat(p, &st) == 0 && S_ISDIR(st.st_mode)) { rm_in(p, NULL); rmdir(p); }
+		else remove(p);
+	}
+	closedir(d);
+	if (!suffix) rmdir(dir);
+}
 
 static int fails = 0;
 #define CK(cond, msg) do { if (cond) printf("  ok   %s\n", msg); \
@@ -59,8 +87,10 @@ static long file_size(const char *p) { struct stat st; return stat(p, &st) == 0 
 
 int main(void) {
 	char home[256];
-	snprintf(home, sizeof(home), "/tmp/hakm_kvc_%ld", (long)getpid());
-	mkdir(home, 0700);
+	char name[64];
+	snprintf(name, sizeof(name), "hakm_kvc_%ld", (long)getpid());
+	snprintf(home, sizeof(home), "%s", tmp_path(name));
+	plat_mkdir(home, 0700);
 	setenv("HAKO_HOME", home, 1);
 	char model[300], model2[300];
 	snprintf(model, sizeof(model), "%s/fake.mlf2", home);
@@ -150,7 +180,7 @@ int main(void) {
 	{
 		char kvdir[400];
 		snprintf(kvdir, sizeof(kvdir), "%s/cache/kv", home);
-		char cmd[500]; snprintf(cmd, sizeof(cmd), "rm -f '%s'/*.kvc", kvdir); (void)system(cmd);
+		rm_in(kvdir, ".kvc");
 
 		/* three 1MB stand-ins with distinct, increasing mtimes */
 		char p1[500], p2[500], p3[500];
@@ -185,7 +215,7 @@ int main(void) {
 	}
 
 	ctx_free(a); ctx_free(b);
-	char cmd[400]; snprintf(cmd, sizeof(cmd), "rm -rf '%s'", home); (void)system(cmd);
+	rm_in(home, NULL);
 	printf(fails ? "test_kvc: %d FAILED\n" : "test_kvc: all passed\n", fails);
 	return fails ? 1 : 0;
 }

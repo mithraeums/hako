@@ -2,6 +2,20 @@
 
 All notable changes to the hako engine (`hakm`).
 
+## [v0.0.10] - 2026-12-01
+
+### added
+- **Windows**: `hakm.exe` from MinGW (MSYS2), one static exe at x86-64-v2 and at v3 as on linux. the model maps through `CreateFileMapping`, the model store and the KV cache live in `%USERPROFILE%\.hako` when HOME is unset (hako sets HOME for the engine it starts), stdin and stdout are binary so `--serve` frames pass untouched, and `hakm pull` runs the curl.exe that Windows 10 and later ship. the few calls Windows spells differently live in `src/plat.h`; the rest is the same C. in a tiny11 (Windows 11) VM with only USERPROFILE set, the eight test suites pass, a greedy completion matches the Mac's to the character in both builds, `hakm pull` installs a model, and hako-code's Windows build streams an answer from Qwen3 0.6B through it
+- `install.ps1`: `irm https://raw.githubusercontent.com/mithraeums/hako/main/install.ps1 | iex` puts hakm.exe in `%USERPROFILE%\.hako\bin`, where hako looks, checked against its sha256, and adds that folder to the user PATH. it tries the v3 build and falls back to the baseline one
+- release builds `hakm-windows-x86_64.zip` and `hakm-windows-x86_64-v3.zip`, after `make test` on the Windows runner (without sanitizers, which MinGW lacks)
+
+### changed
+- an x86-64-v3 build checks for AVX2 and FMA as it starts and says so on a CPU without them, where it died on the first AVX2 instruction. it asks cpuid itself, since not every toolchain links `__builtin_cpu_supports`
+- renames that replace a file (the KV cache, the quantizer, the trainer's checkpoints, `pull`) go through `plat_rename`: on Windows a plain rename fails when the target exists
+- the tests write scratch files to the system's temp dir (`TMPDIR`, Windows' `TEMP`, else /tmp), and `test_kvc` cleans up without a shell
+- `hakm-train` builds on Windows too: `--nice` sets a priority class (10 and up is idle), `--threads` and `--at` go through `plat.h`
+- `--serve`'s reply lengths print as `%lu`: MinGW's gcc checks `printf` against Microsoft's formats, where `%zu` is unknown, and its `werror-check` failed on them
+
 ## [v0.0.9] - 2026-12-01
 
 ### added

@@ -27,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include "plat.h"
 
 typedef float v8 __attribute__((vector_size(32)));
 typedef float v8u __attribute__((vector_size(32), aligned(4)));
@@ -1374,7 +1375,7 @@ int tr_save(const tr_model *m, const char *path, const void *tok, size_t tok_len
 		ok = fwrite(m->p + t->off, 1, nb, f) == nb && fwrite(zero, 1, pad, f) == pad;
 	}
 	if (fclose(f) != 0) ok = 0;
-	if (!ok || rename(tmp, path) != 0) { fprintf(stderr, "train: could not write %s\n", path); remove(tmp); return -1; }
+	if (!ok || plat_rename(tmp, path) != 0) { fprintf(stderr, "train: could not write %s\n", path); remove(tmp); return -1; }
 	return 0;
 }
 
@@ -1443,7 +1444,7 @@ int tr_save_opt(const tr_model *m, const char *path, uint64_t rng) {
 	int ok = fwrite(&h, sizeof h, 1, f) == 1 && (h.version == 1 || fwrite(ex, sizeof ex, 1, f) == 1) &&
 	         fwrite(m->mo, sizeof(float), m->n, f) == m->n && fwrite(m->ve, sizeof(float), m->n, f) == m->n;
 	if (fclose(f) != 0) ok = 0;
-	if (!ok || rename(tmp, path) != 0) { fprintf(stderr, "train: could not write %s\n", path); remove(tmp); return -1; }
+	if (!ok || plat_rename(tmp, path) != 0) { fprintf(stderr, "train: could not write %s\n", path); remove(tmp); return -1; }
 	return 0;
 }
 

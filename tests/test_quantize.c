@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "tmpdir.h"
 
 static int fails = 0;
 static void ck(int c, const char *w) { printf("  %s %s\n", c ? "ok  " : "FAIL", w); if (!c) fails++; }
@@ -126,7 +127,7 @@ int main(void) {
 	/* the moe router keeps f32 under q4_k: a rounded score changes which experts
 	   run. its neighbours in the same layer still quantize, by the usual rule */
 	{
-		const char *in = "/tmp/hakm-test-quantize-moe.mlf2", *out = "/tmp/hakm-test-quantize-moe.q4.mlf2";
+		const char *in = tmp_path("hakm-test-quantize-moe.mlf2"), *out = tmp_path("hakm-test-quantize-moe.q4.mlf2");
 		for (int i = 0; i < 512; i++) x[i] = gauss() * 0.02f;
 		write_moe(in, x);
 		hakm_model m;

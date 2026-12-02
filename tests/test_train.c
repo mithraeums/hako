@@ -446,7 +446,7 @@ int main(void) {
 	ck(tk != NULL, "the engine loads the blob");
 	int *ids = malloc(tlen * sizeof(int));
 	int n = tk ? tok_encode(tk, text, ids, (int)tlen) : -1;
-	printf("    %zu bytes -> %d tokens with %d merges\n", tlen, n, nm);
+	printf("    %lu bytes -> %d tokens with %d merges\n", (unsigned long)tlen, n, nm);
 	ck(n > 0 && n < (int)tlen / 2, "the engine's encoder uses the merges (half as many tokens as bytes)");
 	char *back = malloc(tlen + 1);
 	size_t bl = 0;

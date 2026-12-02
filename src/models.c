@@ -6,24 +6,26 @@
 
 #include <dirent.h>
 #include <errno.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <sys/time.h>
-#include <sys/wait.h>
 #include <unistd.h>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
+#include "plat.h"
 
-static void mkdirp1(const char *p) { mkdir(p, 0755); }
+static void mkdirp1(const char *p) { plat_mkdir(p, 0755); }
 
 int hakm_models_dir(char *out, size_t cap) {
 	const char *hh = getenv("HAKO_HOME");
 	int n;
 	if (hh && *hh) n = snprintf(out, cap, "%s", hh);
 	else {
-		const char *home = getenv("HOME");
+		const char *home = plat_home();
 		if (!home || !*home) return -1;
 		n = snprintf(out, cap, "%s/.hako", home);
 	}
@@ -138,10 +140,66 @@ static void fmt_bytes(double b, char *out, size_t cap) {
 	else               snprintf(out, cap, "%.0f KB", b / 1e3);
 }
 
+/* Windows 10 and later ship curl.exe, so `pull` runs the same curl everywhere.
+   cmd.exe quotes with double quotes and has no /dev/null; a path or URL holds
+   no double quote (Windows forbids it in names, ids are checked, the base URL
+   is ours or the user's). */
+#ifdef _WIN32
+#define Q "\""
+#define NULLDEV "nul"
+#define HAVE_CURL "where curl >nul 2>&1"
+#else
+#define Q "'"
+#define NULLDEV "/dev/null"
+#define HAVE_CURL "command -v curl >/dev/null 2>&1"
+#endif
+
+/* curl -fsSL [-C -] -o tmp url, in the background */
+#ifdef _WIN32
+typedef HANDLE curl_proc;
+static curl_proc curl_start(int resume, const char *tmp, const char *url) {
+	char cmd[4096];
+	int n = snprintf(cmd, sizeof cmd, "curl -fsSL %s-o \"%s\" \"%s\"", resume ? "-C - " : "", tmp, url);
+	if (n < 0 || (size_t)n >= sizeof cmd) return NULL;
+	STARTUPINFOA si; PROCESS_INFORMATION pi;
+	memset(&si, 0, sizeof si); si.cb = sizeof si;
+	if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return NULL;
+	CloseHandle(pi.hThread);
+	return pi.hProcess;
+}
+/* 1 while it runs; else 0 and its exit code (-1 if it could not be read) */
+static int curl_poll(curl_proc p, int *code) {
+	if (WaitForSingleObject(p, 0) == WAIT_TIMEOUT) return 1;
+	DWORD c = 0;
+	*code = GetExitCodeProcess(p, &c) ? (int)c : -1;
+	CloseHandle(p);
+	return 0;
+}
+#else
+typedef pid_t curl_proc;
+static curl_proc curl_start(int resume, const char *tmp, const char *url) {
+	pid_t pid = fork();
+	if (pid == 0) {
+		if (resume) execlp("curl", "curl", "-fsSL", "-C", "-", "-o", tmp, url, (char *)NULL);
+		else        execlp("curl", "curl", "-fsSL", "-o", tmp, url, (char *)NULL);
+		_exit(127);
+	}
+	return pid < 0 ? 0 : pid;
+}
+static int curl_poll(curl_proc p, int *code) {
+	int status = 0;
+	pid_t r = waitpid(p, &status, WNOHANG);
+	if (r == 0 || (r < 0 && errno == EINTR)) return 1;
+	*code = (r == p && WIFEXITED(status)) ? WEXITSTATUS(status) : -1;
+	return 0;
+}
+#endif
+
 /* Content-Length after redirects, via a HEAD; 0 if unknown. */
 static long long remote_size(const char *url) {
 	char cmd[2200];
-	snprintf(cmd, sizeof(cmd), "curl -sIL '%s' 2>/dev/null", url);
+	int n = snprintf(cmd, sizeof(cmd), "curl -sIL " Q "%s" Q " 2>" NULLDEV, url);
+	if (n < 0 || (size_t)n >= sizeof(cmd)) return 0;
 	FILE *p = popen(cmd, "r");
 	if (!p) return 0;
 	long long len = 0;
@@ -166,7 +224,7 @@ int hakm_pull(const char *spec) {
 
 	struct stat st;
 	if (stat(dest, &st) == 0) { printf("already installed: %s (%.2f GB)\n", dest, st.st_size / 1e9); return 0; }
-	if (system("command -v curl >/dev/null 2>&1") != 0) { fprintf(stderr, "hakm: pull needs `curl` on PATH\n"); return -1; }
+	if (system(HAVE_CURL) != 0) { fprintf(stderr, "hakm: pull needs `curl` on PATH\n"); return -1; }
 	mkdirp1(mdir);
 
 	long long total = remote_size(url);
@@ -179,21 +237,13 @@ int hakm_pull(const char *spec) {
 	   saving an HTML error page as weights. A server that refuses byte ranges
 	   (curl exit 33) gets one clean restart. */
 	double t0 = now_s();
-	int status = 0;
+	int code = -1;
 retry:;
-	pid_t pid = fork();
-	if (pid < 0) return -1;
-	if (pid == 0) {
-		if (have) execlp("curl", "curl", "-fsSL", "-C", "-", "-o", tmp, url, (char *)NULL);
-		else      execlp("curl", "curl", "-fsSL", "-o", tmp, url, (char *)NULL);
-		_exit(127);
-	}
+	curl_proc cp = curl_start(have != 0, tmp, url);
+	if (!cp) return -1;
 	double ts = now_s();
-	for (;;) {
-		pid_t r = waitpid(pid, &status, WNOHANG);
-		if (r == pid) break;
-		if (r < 0 && errno != EINTR) break;
-		usleep(200000);
+	while (curl_poll(cp, &code)) {
+		plat_sleep_ms(200);
 		if (!tty) continue;
 		long long cur = (stat(tmp, &st) == 0) ? (long long)st.st_size : 0;
 		double t = now_s();
@@ -205,12 +255,12 @@ retry:;
 		fflush(stderr);
 	}
 	if (tty) fprintf(stderr, "\r%60s\r", "");
-	if (have && WIFEXITED(status) && WEXITSTATUS(status) == 33) {
+	if (have && code == 33) {
 		fprintf(stderr, "  server cannot resume — starting over\n");
 		unlink(tmp); have = 0;
 		goto retry;
 	}
-	int ok = WIFEXITED(status) && WEXITSTATUS(status) == 0 && stat(tmp, &st) == 0;
+	int ok = code == 0 && stat(tmp, &st) == 0;
 	/* Not just "curl said yes": the bytes have to be an MLF2 file. */
 	if (ok) {
 		char magic[4] = {0};
@@ -219,11 +269,10 @@ retry:;
 		if (f) fclose(f);
 		if (!ok) { fprintf(stderr, "hakm: %s is not an MLF2 file\n", url); unlink(tmp); rmdir(mdir); return -1; }
 	} else {
-		fprintf(stderr, "hakm: download failed (curl exit %d); the .part is kept for --resume: %s\n",
-		        WIFEXITED(status) ? WEXITSTATUS(status) : -1, tmp);
+		fprintf(stderr, "hakm: download failed (curl exit %d); the .part is kept for --resume: %s\n", code, tmp);
 		return -1;
 	}
-	if (rename(tmp, dest) != 0) { fprintf(stderr, "hakm: could not move into place: %s\n", strerror(errno)); return -1; }
+	if (plat_rename(tmp, dest) != 0) { fprintf(stderr, "hakm: could not move into place: %s\n", strerror(errno)); return -1; }
 	char sz[32]; fmt_bytes((double)st.st_size, sz, sizeof sz);
 	printf("installed %s (%s, %.1fs)\n", dest, sz, now_s() - t0);
 	return 0;

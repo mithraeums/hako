@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "tmpdir.h"
 
 static int fails = 0;
 static void ck(int c, const char *w) { printf("  %s %s\n", c ? "ok  " : "FAIL", w); if (!c) fails++; }
@@ -32,7 +33,7 @@ static void write_model(const char *path, uint64_t tensor_bytes, int32_t n_token
 }
 
 int main(void) {
-	const char *p = "/tmp/hakm-test-load.mlf2";
+	const char *p = tmp_path("hakm-test-load.mlf2");
 	hakm_model m;
 
 	write_model(p, 64, 1, 1);

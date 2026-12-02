@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.9-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.9"/></a>
+  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.10-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.10"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/deps-libc%20%2B%20libm%20%2B%20pthread-ece7da?style=flat-square&labelColor=14130f" alt="deps"/>
   <img src="https://img.shields.io/badge/runtime-no%20llama.cpp%20%C2%B7%20no%20ollama-ece7da?style=flat-square&labelColor=14130f" alt="no llama.cpp / no ollama"/>
@@ -44,7 +44,7 @@
 <table>
   <tr>
     <td width="33%" valign="top"><b>From scratch.</b><br/><sub>Own safetensors and GGUF → MLF2 converters, own quantizer, own Q4_K/Q6_K/Q8_0 kernels (AVX2, NEON, plain C), own byte-level BPE, own forward pass (qwen2, qwen3, llama, experts), own trainer. No ggml, no llama.cpp, no torch.</sub></td>
-    <td width="33%" valign="top"><b>Three deps.</b><br/><sub>libc + libm + pthread. That is the whole stack. <code>make</code> builds <code>./hakm</code> on Linux / macOS / FreeBSD.</sub></td>
+    <td width="33%" valign="top"><b>Three deps.</b><br/><sub>libc + libm + pthread. That is the whole stack. <code>make</code> builds <code>./hakm</code> on Linux / macOS / FreeBSD / Windows (MinGW).</sub></td>
     <td width="33%" valign="top"><b>Resident + fast.</b><br/><sub><code>--serve</code> keeps the model warm and reuses the KV prefix across turns. Faster than llama.cpp on the same CPU and file, prompts and writing; the 3B writes <code>12.6 tok/s</code> on a 4-core i3.</sub></td>
   </tr>
 </table>
@@ -82,6 +82,7 @@ resident and reuses the KV cache), and [hako-edit](https://github.com/mithraeums
 
 ```sh
 curl -fsSL https://mithraeums.github.io/hakm.sh | sh    # release binary, or a source build where there is none (iSh)
+irm https://raw.githubusercontent.com/mithraeums/hako/main/install.ps1 | iex   # Windows, in PowerShell
 
 git clone https://github.com/mithraeums/hako && cd hako
 make                            # builds ./hakm: libc + libm + pthread, no deps
@@ -232,7 +233,12 @@ blending them, and every number above is warm, same file, same machine.
 
 ## Change Log
 
-### Latest: engine v0.0.9
+### Latest: engine v0.0.10 (and v0.0.9)
+
+- **Windows**: `hakm.exe`, one static exe from MinGW, AVX2 and baseline builds,
+  and a PowerShell installer that puts it where hako looks. The same C as every
+  other build; the few calls Windows spells differently live in `src/plat.h`.
+  hako-code runs it as its engine on Windows too.
 
 - **Faster than llama.cpp on the CPU**, short prompts and long: Qwen3 0.6B q8_0
   reads 2,048 tokens at 198 tok/s (llama.cpp 174; this engine was 35) and writes
@@ -257,8 +263,6 @@ Earlier versions, and the full detail: [CHANGELOG.md](CHANGELOG.md).
 
 ## Known gaps
 
-- **Windows:** the loader uses POSIX `mmap`, which MinGW lacks. Linux (glibc and musl, 64- and
-  32-bit), macOS and FreeBSD build today.
 - **arm64 speed is unmeasured:** the NEON paths are held to x86's bits and pass
   `make test` on real arm64, but are not timed on arm64 hardware.
 - **Tokenizer pretokenizer is simplified** (whitespace-delimited; merges, symbols and special
@@ -281,6 +285,7 @@ src/kvcache.c      the system-prompt KV prefix on disk, with eviction
 src/models.c       hakm list / pull / rm: the model store
 src/train.c        the trainer: backward pass, AdamW, BPE training, MLF2 out
 src/iloss.c        a trainer model's loss in integers, the same to the bit on every machine
+src/plat.h         the few calls POSIX and Windows spell differently (mmap, mkdir, rename, cores)
 src/hakm_api.c     optional in-process library (libhakm.a); not the agent's path
 cli/main.c         the hakm CLI: one-shot / raw / REPL / --chat-stdin / --serve
 cli/train.c        hakm-train, the training loop (make train)
@@ -289,6 +294,7 @@ tools/gguf2mlf.py  offline GGUF → MLF2 converter (pure stdlib)
 tools/hf2mlf.py    offline safetensors → MLF2 converter (pure stdlib)
 tests/             make test (ASan), make arm-check (tests/neon), the real-weights checks and q_ref.py
 install.sh         the installer behind mithraeums.github.io/hakm.sh
+install.ps1        the Windows installer (PowerShell)
 ```
 
 ## Contributing

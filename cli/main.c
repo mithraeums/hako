@@ -44,6 +44,7 @@
 #include "../src/bpe.h"
 #include "../src/sample.h"
 #include "../src/quant.h"
+#include "../src/plat.h"
 
 #include <math.h>
 #include <pthread.h>
@@ -202,10 +203,33 @@ static int chatml_turn(const hakm_tok *tk, int im_start, int im_end,
 }
 
 #ifndef HAKM_VERSION
-#define HAKM_VERSION "0.0.9"
+#define HAKM_VERSION "0.0.10"
+#endif
+
+/* the x86-64-v3 builds check first, and say so on an older CPU rather than
+   die on the first AVX2 instruction (an installer tries this build, then falls
+   back). cpuid itself, since not every toolchain links __builtin_cpu_supports */
+#if defined(__x86_64__) && defined(__AVX2__)
+#include <cpuid.h>
+static int cpu_avx2_fma(void) {
+	unsigned a, b, c, d, lo, hi;
+	if (!__get_cpuid(1, &a, &b, &c, &d)) return 0;
+	if (!(c & (1u << 12)) || !(c & (1u << 27))) return 0;      /* FMA, OSXSAVE */
+	__asm__ volatile ("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+	if ((lo & 6) != 6) return 0;                               /* the OS keeps YMM */
+	if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return 0;
+	return (b >> 5) & 1;                                       /* AVX2 */
+}
 #endif
 
 int main(int argc, char **argv) {
+	plat_init();
+#if defined(__x86_64__) && defined(__AVX2__)
+	if (!cpu_avx2_fma()) {
+		fprintf(stderr, "hakm: this build needs AVX2 and FMA, which this CPU lacks: install the plain x86_64 build\n");
+		return 1;
+	}
+#endif
 	if (argc >= 2 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-v"))) {
 		printf("hakm v%s (build %s %s)\n", HAKM_VERSION, __DATE__, __TIME__);
 		return 0;
@@ -408,7 +432,7 @@ int main(int argc, char **argv) {
 				overflow = 1;
 			if (overflow) {
 				const char *msg = "conversation exceeds context window — trim history or raise --ctx";
-				printf("E %zu\n", strlen(msg)); fwrite(msg, 1, strlen(msg), stdout); fflush(stdout);
+				printf("E %lu\n", (unsigned long)strlen(msg)); fwrite(msg, 1, strlen(msg), stdout); fflush(stdout);
 				hakm_reset(c); kv_n = 0;
 				continue;
 			}
@@ -471,7 +495,7 @@ int main(int argc, char **argv) {
 				if ((olen >= 12 && memcmp(out + olen - 12, "</tool_call>",  12) == 0) ||
 				    (olen >= 13 && memcmp(out + olen - 13, "</write_file>", 13) == 0)) break;
 			}
-			printf("R %zu\n", olen);
+			printf("R %lu\n", (unsigned long)olen);   /* not %zu: MinGW gcc checks printf as Microsoft's */
 			if (out) fwrite(out, 1, olen, stdout);
 			fflush(stdout);
 			free(out);

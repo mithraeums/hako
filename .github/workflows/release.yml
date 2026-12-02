@@ -25,6 +25,8 @@ permissions:
 #          install.sh picks v3 when /proc/cpuinfo has the v3 flags
 #   macOS: one universal binary with an x86_64h slice, which macOS itself picks on
 #          a Haswell+ Intel Mac (arm64 already gets dotprod: Apple's default is M1)
+#   windows: hakm-windows-x86_64 (v2) + hakm-windows-x86_64-v3; install.ps1 tries
+#          v3 first (a v3 hakm exits 1 on a CPU without AVX2/FMA) and falls back
 # -march=native is NEVER used in CI (would SIGILL on older user CPUs). Users
 # building locally still get -march=native by default.
 jobs:
@@ -95,8 +97,62 @@ jobs:
             ${{ matrix.sha }}
           if-no-files-found: error
 
-  # Windows has no engine build: the loader uses POSIX mmap (sys/mman.h), which
-  # MinGW lacks. Needs an #ifdef _WIN32 mmap shim before it can ship here.
+  # Windows: MinGW from MSYS2, one static hakm.exe per level (src/plat.h holds
+  # the few calls Windows spells differently). The tests run without sanitizers,
+  # which MinGW lacks.
+  build-windows:
+    name: build (windows-x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up MSYS2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-gcc
+            make
+            zip
+
+      - name: Test
+        shell: msys2 {0}
+        run: make test CC=gcc
+
+      - name: Build hakm.exe
+        shell: msys2 {0}
+        run: |
+          for v in "" -v3; do
+            if [ -z "$v" ]; then a="-march=x86-64-v2"; else a="-march=x86-64-v3"; fi
+            d="hakm-windows-x86_64$v"
+            make hakm CC=gcc ARCH="$a"
+            mkdir -p "$d" && cp hakm.exe README.md LICENSE "$d/"
+            zip -r "$d.zip" "$d"
+            (cd "$d" && sha256sum hakm.exe > "../$d.sha256")
+          done
+
+      # outside MSYS, with none of its DLLs on PATH: the static exe runs on a
+      # stock Windows, and both builds answer
+      - name: Smoke (powershell)
+        shell: pwsh
+        run: |
+          .\hakm-windows-x86_64\hakm.exe --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\hakm-windows-x86_64-v3\hakm.exe --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: |
+            hakm-windows-x86_64.zip
+            hakm-windows-x86_64.sha256
+            hakm-windows-x86_64-v3.zip
+            hakm-windows-x86_64-v3.sha256
+          if-no-files-found: error
+
   build-freebsd:
     name: build (freebsd-x86_64)
     runs-on: ubuntu-latest
@@ -127,7 +183,7 @@ jobs:
 
   release:
     name: publish release
-    needs: [build, build-freebsd]
+    needs: [build, build-freebsd, build-windows]
     runs-on: ubuntu-latest
     if: always() && needs.build.result == 'success'
     steps:
@@ -156,4 +212,6 @@ jobs:
             dist/**/hakm-linux-arm64.tar.gz
             dist/**/hakm-macos-universal.tar.gz
             dist/**/hakm-freebsd-x86_64.tar.gz
+            dist/**/hakm-windows-x86_64.zip
+            dist/**/hakm-windows-x86_64-v3.zip
             dist/**/*.sha256

@@ -13,7 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include "plat.h"
 
 /* float -> IEEE half, round to nearest even. Overflow saturates to inf. */
 uint16_t f32_to_f16(float f) {
@@ -252,7 +252,7 @@ int hakm_quantize(const char *in, const char *out, const char *type_name) {
 	const mlf2_header *h = &m.h;
 	uint32_t nt = h->n_tensors;
 	mlf2_tensor *dir = calloc(nt, sizeof *dir);
-	int nth = (int)sysconf(_SC_NPROCESSORS_ONLN);
+	int nth = plat_ncpu();
 	if (nth < 1) nth = 1;
 	if (nth > 64) nth = 64;
 	char tmp[4096];
@@ -311,7 +311,7 @@ int hakm_quantize(const char *in, const char *out, const char *type_name) {
 	}
 	if (isatty(2)) fprintf(stderr, "\r\x1b[K");
 	ok &= fclose(f) == 0;
-	if (ok && rename(tmp, out) != 0) ok = 0;
+	if (ok && plat_rename(tmp, out) != 0) ok = 0;
 	if (!ok) { remove(tmp); fprintf(stderr, "hakm quantize: failed writing %s\n", out); }
 	else {
 		double u = in_bytes >= 1e9 ? 1e9 : 1e6;      /* our own models start small */
