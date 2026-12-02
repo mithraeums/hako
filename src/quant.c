@@ -803,6 +803,7 @@ void q6k_p8_tile(const void *pack, int n_in, const int8_t *xq, const float *xs, 
 	for (int J = 0; J < nsb; J++) {
 		const int8_t *w = wq + (size_t)J * 256;
 		__m256i i32[4];
+		for (int a = 0; a < NA; a++) i32[a] = _mm256_setzero_si256();
 		for (int hf = 0; hf < 2; hf++) {
 			__m256i s16[4];
 			for (int a = 0; a < NA; a++) s16[a] = _mm256_setzero_si256();
@@ -818,7 +819,7 @@ void q6k_p8_tile(const void *pack, int n_in, const int8_t *xq, const float *xs, 
 			__m256i scv = _mm256_loadu_si256((const __m256i *)(sc + (size_t)(2 * J + hf) * 8));
 			for (int a = 0; a < NA; a++) {
 				__m256i p = _mm256_madd_epi16(s16[a], scv);
-				i32[a] = hf ? _mm256_add_epi32(i32[a], p) : p;
+				i32[a] = _mm256_add_epi32(i32[a], p);
 			}
 		}
 		__m256 dv = _mm256_loadu_ps(dd + (size_t)(J / 8) * 8);

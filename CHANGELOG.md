@@ -2,7 +2,7 @@
 
 All notable changes to the hako engine (`hakm`).
 
-## [v0.0.9] - 2026-11-30
+## [v0.0.9] - 2026-12-01
 
 ### added
 - `il_nll_each`: the integer loss of each window as well as their sum, the same integers on every machine; Spelaeum's rule 3 asks whether a gain holds across the windows, not only on average
@@ -29,6 +29,7 @@ All notable changes to the hako engine (`hakm`).
 - `hakm --version` and the README badge said v0.0.6, and the README's speed was ~8 tok/s from before v0.0.5; it gives the numbers above, arm64, experts and the GPU path now
 - `test_attn` builds with -ffast-math, as the release builds do, so batch attention is held to decode's bits under the flags that ship (only a clamp check needed a few ulps of room: 100 through SwiGLU is 99.9999924 there)
 - the thread pool's generation counter is 8-aligned: a 32-bit x86 build (iSh) laid it on 4, where its atomic loads could tear
+- `make test` failed under gcc 15, which the linux x86 release runners use: `werror-check` flagged the q6_k eight-row kernel's sums as maybe used uninitialized. the first half of every block set them, which gcc 15 could not see; they start at zero now, the same integers (hako-sho's perplexity is unchanged to the last digit). found by running the release job's `make test` in ubuntu 26.04 before tagging
 
 ## [v0.0.8] - 2026-11-20
 
