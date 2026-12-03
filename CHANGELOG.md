@@ -2,6 +2,18 @@
 
 All notable changes to the hako engine (`hakm`).
 
+## [v0.0.11] - 2026-12-02
+
+### added
+- **a stop that keeps the engine.** `--serve` takes SIGUSR1 as "stop this turn": between prefill chunks and before each written token it ends the turn and sends the usual `R` with what it wrote so far (empty if it was still reading the prompt). the process, the model and the KV cache stay, and the next request picks up from the matching prefix, so a stop no longer costs a cold start and a whole re-read of the chat. a stop that lands after the turn ended is dropped when the next request comes. hakm unblocks SIGUSR1 as `--serve` starts, since a blocked mask survives exec: under a parent that forked it from a thread with SIGUSR1 blocked (hako 0.4.5 did) every stop would stay pending. Windows has no SIGUSR1, so there a stop still ends the process
+- **a loop guard in `--serve`.** a greedy reply that starts repeating itself never stops on its own; hako-sho wrote the same four list lines for 40 seconds and more. when a reply ends in back-to-back copies of one span (three or more, 64 tokens or more), the turn ends and the reply and the cache are cut back to the first copy, so the next turn's history never shows the model its own loop. content repeats too, so short runs are left alone: three blank board rows or a short rule never count, and a span under 8 tokens has to run 256. `test_sample` pins it
+
+### fixed
+- **iSh: signal 4 at the first token.** iSh's x87 has no `fsincos`, and with `-ffast-math` gcc turned RoPE's `cosf` and `sinf` of one angle into that one instruction; v0.0.10 runs it at the start of every prompt. a 32-bit x86 build now drops only the unsafe-math part of `-ffast-math`, so gcc calls libm's `sinf` and `cosf` (`-mno-fancy-math-387` would not do: gcc ignores it when `-march=i586` promises an FPU). built in Alpine 3.14's own i386 gcc 10.3 (the user's iSh toolchain, byte for byte but the build id), every x87 instruction in the binary decodes in iSh's decoder, the tests pass and Qwen3 0.6B writes the same text
+
+### changed
+- a prefix only partly read (a stop mid-prefill) is never saved as the on-disk KV prefix
+
 ## [v0.0.10] - 2026-12-01
 
 ### added

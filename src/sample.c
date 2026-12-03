@@ -101,3 +101,24 @@ int sample_token(sampler *s, float *logits, int n) {
 	hist_push(s, chosen);
 	return chosen;
 }
+
+/* Smallest period first: the run is judged by its own period, so a long run
+ * of "0, " is a period-2 run and never a 12-token loop. Most periods fail on
+ * the first compare, so this costs ~SAMPLE_LOOP_MAX compares a token, nothing
+ * next to a forward pass. */
+int sample_loop_tail(const int *t, int n, int *keep) {
+	for (int p = 1; p <= SAMPLE_LOOP_MAX && 3 * p <= n; p++) {
+		int i = n - 2 * p;
+		while (i < n && t[i] == t[i - p]) i++;
+		if (i < n) continue;
+		/* the run may have begun before the last three copies: walk back to
+		   its start, which measures it and names the copy the model wrote
+		   first (the one kept) */
+		int s = n - 3 * p;
+		while (s > 0 && t[s - 1] == t[s - 1 + p]) s--;
+		if (n - s < (p < SAMPLE_LOOP_SHORT ? SAMPLE_LOOP_SHORT_RUN : SAMPLE_LOOP_RUN)) return 0;
+		*keep = s + p;
+		return p;
+	}
+	return 0;
+}

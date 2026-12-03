@@ -34,6 +34,13 @@
  *                    R <len>\n <len bytes>   (assistant reply)
  *                    E <len>\n <len bytes>   (error; KV cache was reset)
  *                  Exits on EOF / desynced frame. Stats land on stderr.
+ *                  SIGUSR1 stops the turn in flight (prefill or decode): the
+ *                  R carries what was generated so far (empty mid-prefill),
+ *                  the process and its KV cache stay, and the next request
+ *                  picks up from the matching prefix. A signal that lands
+ *                  between turns is dropped when the next request arrives.
+ *                  A reply that loops (one span three times in a row) is cut
+ *                  back to one copy and ends there.
  *   --ctx N     context window in tokens (default 2048)
  *   --no-kv-cache  do not read or write the on-disk KV prefix
  *                  (~/.hako/cache/kv; HAKM_KV_CACHE=0 does the same)
@@ -48,6 +55,7 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -121,9 +129,18 @@ static int run_ppl(hakm_ctx *c, const hakm_tok *tk, const char *file, int win, i
 	return 0;
 }
 
+/* --serve's stop: set by SIGUSR1, read between prefill chunks and before each
+ * sampled token. Only --serve installs the handler. Windows has no SIGUSR1, so
+ * there the caller still stops a turn by ending the process. */
+static volatile sig_atomic_t g_stop = 0;
+#if defined(SIGUSR1) && !defined(_WIN32)
+static void on_stop(int s) { (void)s; g_stop = 1; }
+#endif
+
 /* Feed tokens through the model in batched chunks; return last logits.
  * Batched prefill streams each weight row once per chunk instead of once per
- * token (HAKM_BATCH overrides the chunk size; decode stays token-at-a-time). */
+ * token (HAKM_BATCH overrides the chunk size; decode stays token-at-a-time).
+ * A stop ends it between chunks; c->pos says how far it got. */
 static const float *feed(hakm_ctx *c, const int *toks, int n) {
 	static int B = 0;
 	if (!B) {
@@ -131,7 +148,7 @@ static const float *feed(hakm_ctx *c, const int *toks, int n) {
 		B = (e && atoi(e) > 0) ? atoi(e) : 16;
 	}
 	const float *lg = NULL;
-	for (int i = 0; i < n && c->pos < c->max_seq; ) {
+	for (int i = 0; i < n && c->pos < c->max_seq && !g_stop; ) {
 		int chunk = n - i < B ? n - i : B;
 		const float *t = hakm_forward_batch(c, toks + i, chunk);
 		if (!t) break;
@@ -203,7 +220,7 @@ static int chatml_turn(const hakm_tok *tk, int im_start, int im_end,
 }
 
 #ifndef HAKM_VERSION
-#define HAKM_VERSION "0.0.10"
+#define HAKM_VERSION "0.0.11"
 #endif
 
 /* the x86-64-v3 builds check first, and say so on an older CPU rather than
@@ -397,8 +414,28 @@ int main(int argc, char **argv) {
 		   Loaded once per process (the first request that has no in-process
 		   cache), saved once per process (the first time it was prefilled). */
 		int kvc_saved = 0;
+#if defined(SIGUSR1) && !defined(_WIN32)
+		/* SA_RESTART: a stop that lands while we wait for the next request
+		   must not turn the blocked read into an EOF. A blocked signal mask
+		   survives exec, and a parent that forks from a thread with SIGUSR1
+		   blocked (hako 0.4.5 did) would leave every stop pending forever:
+		   unblock it here. The compute pool starts later from this thread,
+		   so its workers inherit the open mask too. */
+		struct sigaction sa;
+		memset(&sa, 0, sizeof sa);
+		sa.sa_handler = on_stop;
+		sa.sa_flags = SA_RESTART;
+		sigemptyset(&sa.sa_mask);
+		sigaction(SIGUSR1, &sa, NULL);
+		sigset_t us;
+		sigemptyset(&us);
+		sigaddset(&us, SIGUSR1);
+		pthread_sigmask(SIG_UNBLOCK, &us, NULL);
+#endif
 		char hdr[64];
 		while (kv_toks && fgets(hdr, sizeof(hdr), stdin)) {
+			/* a stop aimed at the last turn (it finished first) is stale now */
+			g_stop = 0;
 			int nmsgs = 0, req_new = 0, mt = -1, want_stream = 0;
 			if (sscanf(hdr, "%d %d %d %d", &nmsgs, &req_new, &mt, &want_stream) < 1 || nmsgs <= 0) break;
 			if (req_new <= 0 || req_new > 65536) req_new = n_new;
@@ -456,16 +493,21 @@ int main(int argc, char **argv) {
 			int prefix_fresh = (sys_end > 0 && p < sys_end && sys_end < n);
 			for (int i = p; i < n; i++) kv_toks[i] = buf[i];
 			feed(c, buf + p, n - p);   /* batched prefill of the unseen tail */
-			kv_n = n;
+			/* c->pos, not n: a stop (or a failed chunk) leaves the tail part
+			   fed, and the next request's prefix match resumes from there */
+			kv_n = c->pos;
+			int stopped = g_stop, looped = 0, fed = (kv_n == n);
 			double t1 = wall();
 
-			/* Generate into a buffer; the reply ships length-prefixed in one piece. */
+			/* Generate into a buffer; the reply ships length-prefixed in one piece.
+			   Nothing to sample from if the prefill did not finish. */
 			size_t ocap = 4096, olen = 0;
 			char *out = malloc(ocap);
 			int gen = 0;
 			char piece[16];
 			sampler_reset_hist(&sp);
-			while (out && gen < req_new && c->pos < c->max_seq) {
+			while (out && fed && gen < req_new && c->pos < c->max_seq) {
+				if (g_stop) { stopped = 1; break; }
 				int id = sample_token(&sp, c->logits, c->vocab);
 				if (id == tok_eos(tk)) break;
 				int w = tok_decode_id(tk, id, piece, sizeof(piece));
@@ -485,6 +527,18 @@ int main(int argc, char **argv) {
 				hakm_forward(c, id);
 				kv_toks[kv_n++] = id;	/* keep kv_toks == fed tokens; kv_n tracks c->pos */
 				gen++;
+				/* A greedy loop (the same list lines over and over) runs to the
+				   cap. Keep one copy, drop the rest from the reply AND the cache,
+				   so the next turn's history matches and never shows the model
+				   its own loop. The streamed T frames already showed the extra
+				   copies; the R is the reply. */
+				int keep = 0, lp = sample_loop_tail(kv_toks + n, gen, &keep);
+				if (lp) {
+					for (int k = n + keep; k < kv_n; k++)
+						olen -= (size_t)tok_decode_id(tk, kv_toks[k], piece, sizeof(piece));
+					kv_n = n + keep; c->pos = kv_n; gen = keep; looped = lp;
+					break;
+				}
 				/* Stop the moment a tool call closes. The agent's Qwen dialect is
 				   one <tool_call>…</tool_call> per turn: emit it, hand off, wait
 				   for the observation. Stopping here means a call can never be
@@ -501,9 +555,13 @@ int main(int argc, char **argv) {
 			free(out);
 			double t2 = wall();
 			fprintf(stderr, "[serve: %d cached + %d prefilled (%.1fs) + %d generated (%.1fs, %.2f tok/s)]\n",
-			        p, n - p, t1 - t0, gen, t2 - t1, gen > 0 ? gen / (t2 - t1) : 0.0);
-			/* After the reply is on the wire, so nobody waits on the write. */
-			if (!kvc_saved && prefix_fresh && kvc_enabled()) {
+			        p, kv_n - gen - p, t1 - t0, gen, t2 - t1, gen > 0 ? gen / (t2 - t1) : 0.0);
+			if (stopped && !fed) fprintf(stderr, "[serve: stopped mid-prefill, %d of %d tokens in the cache]\n", kv_n, n);
+			else if (stopped)    fprintf(stderr, "[serve: stopped after %d generated]\n", gen);
+			if (looped) fprintf(stderr, "[serve: reply looped on a %d-token span; cut to one copy]\n", looped);
+			/* After the reply is on the wire, so nobody waits on the write.
+			   Only a prefix that was fed whole is worth a file. */
+			if (!kvc_saved && prefix_fresh && kv_n >= sys_end && kvc_enabled()) {
 				kvc_saved = 1;
 				double ts = wall();
 				int rc = kvc_save(c, path, kv_toks, sys_end);

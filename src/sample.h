@@ -32,3 +32,17 @@ void sampler_reset_hist(sampler *s);
 
 /* Pick a token id from logits[0..n). Mutates s->rng and the history ring. */
 int sample_token(sampler *s, float *logits, int n);
+
+/* Loop guard. A greedy reply that starts repeating itself never stops on its
+ * own (same context, same pick) until the token cap. If t[0..n) ends in a run
+ * of back-to-back copies of one span (at least three, and at least
+ * SAMPLE_LOOP_RUN tokens), return that span's length in tokens and set *keep to
+ * the tokens worth keeping: everything before the repeating began, plus one
+ * copy. Else return 0. Content repeats too (a board's three blank rows, a
+ * "----" rule, "0, 0, 0"), so a short run is left alone, and a span under
+ * SAMPLE_LOOP_SHORT tokens must run SAMPLE_LOOP_SHORT_RUN before it counts. */
+#define SAMPLE_LOOP_SHORT     8
+#define SAMPLE_LOOP_RUN       64
+#define SAMPLE_LOOP_SHORT_RUN 256
+#define SAMPLE_LOOP_MAX       512
+int sample_loop_tail(const int *t, int n, int *keep);

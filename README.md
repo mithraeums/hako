@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.10-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.10"/></a>
+  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.11-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.11"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/deps-libc%20%2B%20libm%20%2B%20pthread-ece7da?style=flat-square&labelColor=14130f" alt="deps"/>
   <img src="https://img.shields.io/badge/runtime-no%20llama.cpp%20%C2%B7%20no%20ollama-ece7da?style=flat-square&labelColor=14130f" alt="no llama.cpp / no ollama"/>
@@ -178,6 +178,8 @@ Flags: `-n` new-tokens · `-t` temp (0 = greedy) · `-p` top_p · `-k` top_k ·
    is just `pos = p`; only the unseen tail prefills. This is how the agent gets
    warm turns in seconds instead of re-prefilling the whole system prompt every
    turn. Optional per-request temperature (greedy on tool turns) and token cap.
+   SIGUSR1 stops the turn in flight and keeps the process and its cache, and a
+   reply that loops is cut back to its first copy.
 
 <p align="center"><sub><b>—— IV ——</b></sub></p>
 
@@ -233,8 +235,15 @@ blending them, and every number above is warm, same file, same machine.
 
 ## Change Log
 
-### Latest: engine v0.0.10 (and v0.0.9)
+### Latest: engine v0.0.11 (and v0.0.10, v0.0.9)
 
+- **A stop keeps the engine warm**: `--serve` ends a turn on SIGUSR1 and keeps
+  the process and its cache, so a stopped turn no longer costs a re-read of the
+  whole chat.
+- **Loop guard**: a reply that keeps repeating itself ends there, cut back to its
+  first copy.
+- **Runs on iSh**: a 32-bit build no longer uses an x87 instruction iSh's
+  emulator lacks.
 - **Windows**: `hakm.exe`, one static exe from MinGW, AVX2 and baseline builds,
   and a PowerShell installer that puts it where hako looks. The same C as every
   other build; the few calls Windows spells differently live in `src/plat.h`.

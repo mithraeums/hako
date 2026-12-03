@@ -14,9 +14,16 @@ CC      ?= cc
 # Ask the COMPILER what it targets, not uname: uname under an emulator reports
 # whatever the emulator feels like, and this decision must not depend on that.
 # __i386__ means 32-bit x86, which in practice means iSh.
+# iSh's x87 has no fsincos (signal 4 at the first RoPE, v0.0.10), and gcc
+# merges RoPE's cosf and sinf into one when -ffast-math allows unsafe math;
+# with -march=i586 (Alpine x86) the FPU is assumed, so -mno-fancy-math-387 is
+# ignored. Without unsafe math gcc calls libm's sinf/cosf instead; the rest of
+# -ffast-math stays.
 ARCH_DEFAULT := -march=native
+I386_CFLAGS :=
 ifneq (,$(shell $(CC) -dM -E - </dev/null 2>/dev/null | grep -c '__i386__' | grep -v '^0$$'))
   ARCH_DEFAULT :=
+  I386_CFLAGS := -fno-unsafe-math-optimizations
 endif
 ARCH    ?= $(ARCH_DEFAULT)
 # -std=c11 hides everything that is not ISO C, and on musl (Alpine / iSh) that
@@ -25,6 +32,7 @@ ARCH    ?= $(ARCH_DEFAULT)
 # ever showed up on the phone. _DEFAULT_SOURCE asks for the usual POSIX+BSD
 # surface on both libcs; it is the standard companion to a strict -std=.
 CFLAGS  ?= -O3 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -ffast-math -pthread $(ARCH)
+CFLAGS  += $(I386_CFLAGS)
 LDLIBS  := -lm -lpthread
 # Windows (MinGW, as MSYS2 ships it): one static hakm.exe, 64-bit file offsets so
 # stat() sees a 4 GB model whole, and C99 printf. Asked of the compiler, as above.
@@ -82,7 +90,7 @@ $(LIBA): $(EMBED_OBJ)
 # Test binaries build into build/, out of the way of the source. `make test_attn`
 # and friends still work: each name is an alias for build/<name>.
 B := build
-TESTS := test_attn test_arch test_train test_iloss test_quantize test_kvc test_q8 test_load test_quant test_kdot test_api
+TESTS := test_attn test_arch test_train test_iloss test_quantize test_kvc test_q8 test_load test_sample test_quant test_kdot test_api
 TCFLAGS = -O1 -g -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -pthread $(SAN) $(PLAT_CFLAGS)
 
 $(B):
@@ -123,6 +131,10 @@ $(B)/test_kvc: tests/test_kvc.c src/kvcache.c $(wildcard src/*.h include/*.h) | 
 
 # Q8_0 fused dot vs float reference, per block and whole row. ASan + the real
 # SIMD path (-march=native), because the kernel is what is under test.
+# the serve loop guard: pure token arrays, no model
+$(B)/test_sample: tests/test_sample.c src/sample.c src/nn.c src/quant.c src/loader.c $(wildcard src/*.h include/*.h) | $(B)
+	$(CC) $(TCFLAGS) $(ARCH) -o $@ tests/test_sample.c src/sample.c src/nn.c src/quant.c src/loader.c -lm -lpthread
+
 $(B)/test_q8: tests/test_q8.c src/quant.c $(wildcard src/*.h include/*.h) | $(B)
 	$(CC) $(TCFLAGS) $(ARCH) -o $@ tests/test_q8.c src/quant.c -lm -lpthread
 
@@ -160,9 +172,9 @@ SAN := $(shell printf 'int main(void){return 0;}\n' | $(CC) -fsanitize=address,u
 # The ASan gates, one command. Built as files, RUN every time: with the run
 # inside the build rule, a second `make test` said "nothing to be done" and
 # tested nothing.
-test: $(B)/test_attn $(B)/test_arch $(B)/test_train $(B)/test_iloss $(B)/test_quantize $(B)/test_kvc $(B)/test_q8 $(B)/test_load werror-check
+test: $(B)/test_attn $(B)/test_arch $(B)/test_train $(B)/test_iloss $(B)/test_quantize $(B)/test_kvc $(B)/test_q8 $(B)/test_load $(B)/test_sample werror-check
 	@[ -n "$(SAN)" ] || echo "test: this compiler has no ASan/UBSan — running the tests without them"
-	@$(B)/test_attn && $(B)/test_arch && $(B)/test_train && $(B)/test_iloss && $(B)/test_quantize && $(B)/test_kvc && $(B)/test_q8 && $(B)/test_load
+	@$(B)/test_attn && $(B)/test_arch && $(B)/test_train && $(B)/test_iloss && $(B)/test_quantize && $(B)/test_kvc && $(B)/test_q8 && $(B)/test_load && $(B)/test_sample
 
 # hakm's own sources with the release flags and warnings as errors. the tests
 # build without -ffast-math, so they never saw clang call quantize.c's
@@ -178,7 +190,7 @@ werror-check:
 
 clean:
 	rm -rf hakm hakm-train $(B) $(LIBA) $(EMBED_OBJ) $(OBJ)
-	rm -rf test_quant test_kdot test_api test_kvc test_attn test_arch test_iloss test_quantize test_q8 test_load *.dSYM
+	rm -rf test_quant test_kdot test_api test_kvc test_attn test_arch test_iloss test_quantize test_q8 test_load test_sample *.dSYM
 
 # The NEON paths, compiled for arm64 with warnings as errors. x86 builds never see that
 # code, and v0.0.4's first tag failed on both ARM builders for a missing include.
