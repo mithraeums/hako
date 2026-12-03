@@ -2,13 +2,14 @@
 
 All notable changes to the hako engine (`hakm`).
 
-## [v0.0.11] - 2026-12-02
+## [v0.0.11] - 2026-12-03
 
 ### added
 - **a stop that keeps the engine.** `--serve` takes SIGUSR1 as "stop this turn": between prefill chunks and before each written token it ends the turn and sends the usual `R` with what it wrote so far (empty if it was still reading the prompt). the process, the model and the KV cache stay, and the next request picks up from the matching prefix, so a stop no longer costs a cold start and a whole re-read of the chat. a stop that lands after the turn ended is dropped when the next request comes. hakm unblocks SIGUSR1 as `--serve` starts, since a blocked mask survives exec: under a parent that forked it from a thread with SIGUSR1 blocked (hako 0.4.5 did) every stop would stay pending. Windows has no SIGUSR1, so there a stop still ends the process
 - **a loop guard in `--serve`.** a greedy reply that starts repeating itself never stops on its own; hako-sho wrote the same four list lines for 40 seconds and more. when a reply ends in back-to-back copies of one span (three or more, 64 tokens or more), the turn ends and the reply and the cache are cut back to the first copy, so the next turn's history never shows the model its own loop. content repeats too, so short runs are left alone: three blank board rows or a short rule never count, and a span under 8 tokens has to run 256. `test_sample` pins it
 
 ### fixed
+- **the windows v3 download was the v2 build.** the release job builds both levels in one folder, and on the second pass msys make found the first `hakm.exe`, took it for the target and built nothing, so v0.0.10 and the first v0.0.11 build shipped the x86-64-v2 exe in both zips, with the same sha256. install.ps1 runs the v3 exe's `--version` to choose, so every CPU passed, the installer said "this CPU has AVX2 and FMA" and installed it, and AVX2 machines ran at v2 speed. each pass now deletes the last exe before it builds, and the job fails if the two exes come out the same. v0.0.11 is tagged again on this fix
 - **iSh: signal 4 at the first token.** iSh's x87 has no `fsincos`, and with `-ffast-math` gcc turned RoPE's `cosf` and `sinf` of one angle into that one instruction; v0.0.10 runs it at the start of every prompt. a 32-bit x86 build now drops only the unsafe-math part of `-ffast-math`, so gcc calls libm's `sinf` and `cosf` (`-mno-fancy-math-387` would not do: gcc ignores it when `-march=i586` promises an FPU). built in Alpine 3.14's own i386 gcc 10.3 (the user's iSh toolchain, byte for byte but the build id), every x87 instruction in the binary decodes in iSh's decoder, the tests pass and Qwen3 0.6B writes the same text
 
 ### changed

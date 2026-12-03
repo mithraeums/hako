@@ -126,11 +126,17 @@ jobs:
           for v in "" -v3; do
             if [ -z "$v" ]; then a="-march=x86-64-v2"; else a="-march=x86-64-v3"; fi
             d="hakm-windows-x86_64$v"
+            # msys make finds hakm.exe for the target hakm and, with ARCH not a
+            # prerequisite, skipped the second build: v3 shipped the v2 exe
+            rm -f hakm.exe
             make hakm CC=gcc ARCH="$a"
             mkdir -p "$d" && cp hakm.exe README.md LICENSE "$d/"
             zip -r "$d.zip" "$d"
             (cd "$d" && sha256sum hakm.exe > "../$d.sha256")
           done
+          if cmp -s hakm-windows-x86_64/hakm.exe hakm-windows-x86_64-v3/hakm.exe; then
+            echo "the v3 exe is the v2 exe"; exit 1
+          fi
 
       # outside MSYS, with none of its DLLs on PATH: the static exe runs on a
       # stock Windows, and both builds answer
