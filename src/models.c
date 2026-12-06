@@ -224,7 +224,12 @@ int hakm_pull(const char *spec) {
 
 	struct stat st;
 	if (stat(dest, &st) == 0) { printf("already installed: %s (%.2f GB)\n", dest, st.st_size / 1e9); return 0; }
+#ifdef PLAT_NO_SPAWN
+	fprintf(stderr, "hakm: pull runs curl, and this system runs no other program: fetch %s and open it by path\n", url);
+	return -1;
+#else
 	if (system(HAVE_CURL) != 0) { fprintf(stderr, "hakm: pull needs `curl` on PATH\n"); return -1; }
+#endif
 	mkdirp1(mdir);
 
 	long long total = remote_size(url);

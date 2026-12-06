@@ -603,9 +603,17 @@ int q8_0_dot_4x2(const void *w, size_t rb, int n_in, const int8_t *xq,
  * at once, eight groups add up in int16 (at most 8·2·15·127 = 30480), and the
  * sub-block's d·s and dmin·m come in per lane as floats. The pack is a few KB
  * per eight rows, made once and used for every activation of the batch, so the
- * weights stay mapped from the file (no repacked copy of the model). */
+ * weights stay mapped from the file (no repacked copy of the model).
+ * arm64 with sdot packs the same bytes (rows 0..3 are the first 16 of a
+ * group, rows 4..7 the next) and dots a group with sdot by element, straight
+ * into int32; its float fold is AVX2's op for op, so the two give the same
+ * bits. Without sdot (or AVX2 and FMA) there is no pack: the one-row dots. */
+#if (defined(HAKM_AVX2) && defined(__FMA__)) || defined(HAKM_NEON_DOTPROD)
+#define HAKM_PACK8 1
+#endif
+
 size_t q4k_pack8_size(int n_in) {
-#if defined(HAKM_AVX2) && defined(__FMA__)
+#if defined(HAKM_PACK8)
 	if (n_in <= 0 || n_in % QK_K) return 0;
 	return (size_t)n_in * 8 + (size_t)(n_in / 32) * 8 * 2 * sizeof(float);
 #else
@@ -630,15 +638,42 @@ static inline void t8x8_epi32(__m256i v[8]) {
 	v[2] = _mm256_permute2x128_si256(u2, u6, 0x20); v[6] = _mm256_permute2x128_si256(u2, u6, 0x31);
 	v[3] = _mm256_permute2x128_si256(u3, u7, 0x20); v[7] = _mm256_permute2x128_si256(u3, u7, 0x31);
 }
+#elif defined(HAKM_NEON_DOTPROD)
+/* v[0..3] are four rows of four 32-bit lanes; afterwards v[k] holds lane k of
+   each row (a 4x4 transpose) */
+static inline void t4x4_u32(uint32x4_t v[4]) {
+	uint64x2_t t0 = vreinterpretq_u64_u32(vtrn1q_u32(v[0], v[1])), t1 = vreinterpretq_u64_u32(vtrn2q_u32(v[0], v[1]));
+	uint64x2_t t2 = vreinterpretq_u64_u32(vtrn1q_u32(v[2], v[3])), t3 = vreinterpretq_u64_u32(vtrn2q_u32(v[2], v[3]));
+	v[0] = vreinterpretq_u32_u64(vtrn1q_u64(t0, t2));
+	v[1] = vreinterpretq_u32_u64(vtrn1q_u64(t1, t3));
+	v[2] = vreinterpretq_u32_u64(vtrn2q_u64(t0, t2));
+	v[3] = vreinterpretq_u32_u64(vtrn2q_u64(t1, t3));
+}
+
+/* eight rows of 32 bytes (lo[r] the first 16, hi[r] the next) out as 256
+   pack bytes: for each group of four bytes, rows 0..3 then rows 4..7 */
+static inline void p8_store(uint8_t *o, uint32x4_t lo[8], uint32x4_t hi[8]) {
+	t4x4_u32(lo); t4x4_u32(lo + 4); t4x4_u32(hi); t4x4_u32(hi + 4);
+	for (int g = 0; g < 4; g++) {
+		vst1q_u8(o + 32 * g,            vreinterpretq_u8_u32(lo[g]));
+		vst1q_u8(o + 32 * g + 16,       vreinterpretq_u8_u32(lo[4 + g]));
+		vst1q_u8(o + 32 * (4 + g),      vreinterpretq_u8_u32(hi[g]));
+		vst1q_u8(o + 32 * (4 + g) + 16, vreinterpretq_u8_u32(hi[4 + g]));
+	}
+}
 #endif
 
 int q4k_pack8(const void *rows, size_t rb, int n_in, void *pack) {
-#if defined(HAKM_AVX2) && defined(__FMA__)
+#if defined(HAKM_PACK8)
 	if (!q4k_pack8_size(n_in)) return 0;
 	int nb = n_in / QK_K, nsb = n_in / 32;
 	uint8_t *wq = (uint8_t *)pack;
 	float *ds = (float *)(wq + (size_t)n_in * 8), *dm = ds + (size_t)nsb * 8;
+#if defined(HAKM_AVX2)
 	const __m256i lo = _mm256_set1_epi8(0x0F);
+#else
+	const uint8x16_t lo = vdupq_n_u8(0x0F);
+#endif
 	for (int i = 0; i < nb; i++) {
 		const block_q4_K *b[8];
 		for (int r = 0; r < 8; r++) b[r] = (const block_q4_K *)((const uint8_t *)rows + (size_t)r * rb) + i;
@@ -652,6 +687,8 @@ int q4k_pack8(const void *rows, size_t rb, int n_in, void *pack) {
 			}
 		}
 		for (int k = 0; k < 4; k++) {        /* 64 weights: sub-blocks 2k (low nibbles) and 2k+1 */
+			uint8_t *oL = wq + (size_t)(i * 8 + 2 * k) * 256, *oH = oL + 256;
+#if defined(HAKM_AVX2)
 			__m256i L[8], H[8];
 			for (int r = 0; r < 8; r++) {
 				__m256i q = _mm256_loadu_si256((const __m256i *)(b[r]->qs + 32 * k));
@@ -660,11 +697,22 @@ int q4k_pack8(const void *rows, size_t rb, int n_in, void *pack) {
 			}
 			t8x8_epi32(L);
 			t8x8_epi32(H);
-			uint8_t *oL = wq + (size_t)(i * 8 + 2 * k) * 256, *oH = oL + 256;
 			for (int g = 0; g < 8; g++) {
 				_mm256_storeu_si256((__m256i *)(oL + 32 * g), L[g]);
 				_mm256_storeu_si256((__m256i *)(oH + 32 * g), H[g]);
 			}
+#else
+			uint32x4_t Ll[8], Lh[8], Hl[8], Hh[8];
+			for (int r = 0; r < 8; r++) {
+				uint8x16_t q0 = vld1q_u8(b[r]->qs + 32 * k), q1 = vld1q_u8(b[r]->qs + 32 * k + 16);
+				Ll[r] = vreinterpretq_u32_u8(vandq_u8(q0, lo));
+				Lh[r] = vreinterpretq_u32_u8(vandq_u8(q1, lo));
+				Hl[r] = vreinterpretq_u32_u8(vshrq_n_u8(q0, 4));
+				Hh[r] = vreinterpretq_u32_u8(vshrq_n_u8(q1, 4));
+			}
+			p8_store(oL, Ll, Lh);
+			p8_store(oH, Hl, Hh);
+#endif
 		}
 	}
 	return 1;
@@ -708,11 +756,55 @@ void q4k_p8_tile(const void *pack, int n_in, const int8_t *xq, const float *xs,
 	}
 	for (int a = 0; a < NA; a++) _mm256_storeu_ps(out + 8 * a, fa[a]);
 }
+#elif defined(HAKM_NEON_DOTPROD)
+/* group g of sub-block J against activation a: rows 0..3 into s[a][0], rows
+   4..7 into s[a][1], the four activation bytes being lane L of x[a][X] (the
+   sub-block's 32 bytes as two registers). L must be a constant, so one call
+   per group */
+#define P8_GROUP(s, g, X, L) do { \
+		const int8x16_t w0_ = vld1q_s8(w + 32 * (g)), w1_ = vld1q_s8(w + 32 * (g) + 16); \
+		for (int a = 0; a < NA; a++) { \
+			s[a][0] = vdotq_laneq_s32(s[a][0], w0_, x[a][X], L); \
+			s[a][1] = vdotq_laneq_s32(s[a][1], w1_, x[a][X], L); \
+		} \
+	} while (0)
+
+static inline __attribute__((always_inline))
+void q4k_p8_tile(const void *pack, int n_in, const int8_t *xq, const float *xs,
+                 const float *axs, float *out, const int NA) {
+	int nsb = n_in / 32;
+	const int8_t *wq = (const int8_t *)pack;
+	const float *ds = (const float *)(wq + (size_t)n_in * 8), *dm = ds + (size_t)nsb * 8;
+	float32x4_t fa[4][2];
+	for (int a = 0; a < NA; a++) fa[a][0] = fa[a][1] = vdupq_n_f32(0.0f);
+	for (int J = 0; J < nsb; J++) {
+		const int8_t *w = wq + (size_t)J * 256;
+		int32x4_t s[4][2];
+		int8x16_t x[4][2];
+		for (int a = 0; a < NA; a++) {
+			const int8_t *xa = xq + (size_t)a * n_in + (size_t)J * 32;
+			x[a][0] = vld1q_s8(xa); x[a][1] = vld1q_s8(xa + 16);
+			s[a][0] = s[a][1] = vdupq_n_s32(0);
+		}
+		P8_GROUP(s, 0, 0, 0); P8_GROUP(s, 1, 0, 1); P8_GROUP(s, 2, 0, 2); P8_GROUP(s, 3, 0, 3);
+		P8_GROUP(s, 4, 1, 0); P8_GROUP(s, 5, 1, 1); P8_GROUP(s, 6, 1, 2); P8_GROUP(s, 7, 1, 3);
+		const float32x4_t ds0 = vld1q_f32(ds + (size_t)J * 8), ds1 = vld1q_f32(ds + (size_t)J * 8 + 4);
+		const float32x4_t dm0 = vld1q_f32(dm + (size_t)J * 8), dm1 = vld1q_f32(dm + (size_t)J * 8 + 4);
+		for (int a = 0; a < NA; a++) {
+			const float32x4_t xv = vdupq_n_f32(xs[(size_t)a * nsb + J]), av = vdupq_n_f32(axs[(size_t)a * nsb + J]);
+			float32x4_t v0 = vmulq_f32(vcvtq_f32_s32(s[a][0]), vmulq_f32(ds0, xv));
+			float32x4_t v1 = vmulq_f32(vcvtq_f32_s32(s[a][1]), vmulq_f32(ds1, xv));
+			fa[a][0] = vaddq_f32(fa[a][0], vfmsq_f32(v0, dm0, av));
+			fa[a][1] = vaddq_f32(fa[a][1], vfmsq_f32(v1, dm1, av));
+		}
+	}
+	for (int a = 0; a < NA; a++) { vst1q_f32(out + 8 * a, fa[a][0]); vst1q_f32(out + 8 * a + 4, fa[a][1]); }
+}
 #endif
 
 void q4k_dot_pack8(const void *pack, int n_in, int na, const int8_t *xq,
                    const float *xs, const float *axs, float *out) {
-#if defined(HAKM_AVX2) && defined(__FMA__)
+#if defined(HAKM_PACK8)
 	switch (na) {
 	case 4: q4k_p8_tile(pack, n_in, xq, xs, axs, out, 4); break;
 	case 3: q4k_p8_tile(pack, n_in, xq, xs, axs, out, 3); break;
@@ -730,11 +822,13 @@ void q4k_dot_pack8(const void *pack, int n_in, int na, const int8_t *xq,
  * weight's sign moves onto the activation (sign_epi8), one op where abs and
  * sign of the activation would be two. Scales are per 16 weights, so each
  * 16 sums in int16 (at most 4·2·32·127 = 32512), takes its int8 scale by a
- * madd into int32, and a 32-block becomes one float FMA by d·xs. */
+ * madd into int32, and a 32-block becomes one float FMA by d·xs.
+ * sdot multiplies signed bytes as they are: each 16 sums exactly in int32,
+ * times its scale (kept plain, not twice over), the same integer. */
 size_t q6k_pack8_size(int n_in) {
-#if defined(HAKM_AVX2) && defined(__FMA__)
+#if defined(HAKM_PACK8)
 	if (n_in <= 0 || n_in % QK_K) return 0;
-	/* values, scales as int16 pairs per row and 16 weights, d per row and block */
+	/* values, scales as int32 per row and 16 weights, d per row and block */
 	return (size_t)n_in * 8 + (size_t)(n_in / 16) * 32 + (size_t)(n_in / QK_K) * 8 * sizeof(float);
 #else
 	(void)n_in;
@@ -743,14 +837,19 @@ size_t q6k_pack8_size(int n_in) {
 }
 
 int q6k_pack8(const void *rows, size_t rb, int n_in, void *pack) {
-#if defined(HAKM_AVX2) && defined(__FMA__)
+#if defined(HAKM_PACK8)
 	if (!q6k_pack8_size(n_in)) return 0;
 	int nb = n_in / QK_K;
 	int8_t *wq = (int8_t *)pack;
 	int32_t *sc = (int32_t *)(wq + (size_t)n_in * 8);
 	float *dd = (float *)(sc + (size_t)(n_in / 16) * 8);
+#if defined(HAKM_AVX2)
 	const __m256i lo4 = _mm256_set1_epi8(0x0F), m3 = _mm256_set1_epi8(3), m30 = _mm256_set1_epi8(0x30);
 	const __m256i b32 = _mm256_set1_epi8(32);
+#else
+	const uint8x16_t m4 = vdupq_n_u8(0x0F), m30 = vdupq_n_u8(0x30);
+	const int8x16_t b32 = vdupq_n_s8(32);
+#endif
 	for (int i = 0; i < nb; i++) {
 		const block_q6_K *b[8];
 		for (int r = 0; r < 8; r++) b[r] = (const block_q6_K *)((const uint8_t *)rows + (size_t)r * rb) + i;
@@ -758,10 +857,16 @@ int q6k_pack8(const void *rows, size_t rb, int n_in, void *pack) {
 			dd[(size_t)i * 8 + r] = f16_to_f32(b[r]->d);
 			for (int k = 0; k < 16; k++) {
 				int32_t v = b[r]->scales[k];
+#if defined(HAKM_AVX2)
+				/* the int16 twice, for the madd that takes both halves of a lane */
 				sc[((size_t)i * 16 + k) * 8 + r] = (int32_t)(((uint32_t)v & 0xFFFF) | ((uint32_t)v << 16));
+#else
+				sc[((size_t)i * 16 + k) * 8 + r] = v;
+#endif
 			}
 		}
 		for (int h = 0; h < 2; h++) {
+#if defined(HAKM_AVX2)
 			__m256i V[4][8];               /* [32-group g of the half][row] */
 			for (int r = 0; r < 8; r++) {
 				const uint8_t *ql = b[r]->ql + 64 * h, *qh = b[r]->qh + 32 * h;
@@ -782,6 +887,28 @@ int q6k_pack8(const void *rows, size_t rb, int n_in, void *pack) {
 				int8_t *o = wq + (size_t)(i * 8 + h * 4 + g) * 256;
 				for (int e = 0; e < 8; e++) _mm256_storeu_si256((__m256i *)(o + 32 * e), V[g][e]);
 			}
+#else
+			/* group g of the half: the low nibbles of ql[0..31] (g 0) or
+			   ql[32..63] (g 1), the high ones (g 2, 3), with qh's bit pair g on
+			   top, less 32 */
+			for (int g = 0; g < 4; g++) {
+				uint32x4_t vlo[8], vhi[8];
+				for (int r = 0; r < 8; r++) {
+					const uint8_t *ql = b[r]->ql + 64 * h + 32 * (g & 1), *qh = b[r]->qh + 32 * h;
+					for (int c = 0; c < 2; c++) {
+						uint8x16_t l = vld1q_u8(ql + 16 * c), t = vld1q_u8(qh + 16 * c);
+						uint8x16_t nib = g < 2 ? vandq_u8(l, m4) : vshrq_n_u8(l, 4);
+						uint8x16_t top = g == 0 ? vandq_u8(vshlq_n_u8(t, 4), m30)
+						               : g == 1 ? vandq_u8(vshlq_n_u8(t, 2), m30)
+						               : g == 2 ? vandq_u8(t, m30)
+						                        : vandq_u8(vshrq_n_u8(t, 2), m30);
+						uint32x4_t v = vreinterpretq_u32_s8(vsubq_s8(vreinterpretq_s8_u8(vorrq_u8(nib, top)), b32));
+						if (c) vhi[r] = v; else vlo[r] = v;
+					}
+				}
+				p8_store((uint8_t *)wq + (size_t)(i * 8 + h * 4 + g) * 256, vlo, vhi);
+			}
+#endif
 		}
 	}
 	return 1;
@@ -828,10 +955,44 @@ void q6k_p8_tile(const void *pack, int n_in, const int8_t *xq, const float *xs, 
 	}
 	for (int a = 0; a < NA; a++) _mm256_storeu_ps(out + 8 * a, fa[a]);
 }
+#elif defined(HAKM_NEON_DOTPROD)
+static inline __attribute__((always_inline))
+void q6k_p8_tile(const void *pack, int n_in, const int8_t *xq, const float *xs, float *out, const int NA) {
+	int nsb = n_in / 32;
+	const int8_t *wq = (const int8_t *)pack;
+	const int32_t *sc = (const int32_t *)(wq + (size_t)n_in * 8);
+	const float *dd = (const float *)(sc + (size_t)(n_in / 16) * 8);
+	float32x4_t fa[4][2];
+	for (int a = 0; a < NA; a++) fa[a][0] = fa[a][1] = vdupq_n_f32(0.0f);
+	for (int J = 0; J < nsb; J++) {
+		const int8_t *w = wq + (size_t)J * 256;
+		int32x4_t s[4][2], u[4][2];    /* the first 16 weights' sums, the second 16's */
+		int8x16_t x[4][2];
+		for (int a = 0; a < NA; a++) {
+			const int8_t *xa = xq + (size_t)a * n_in + (size_t)J * 32;
+			x[a][0] = vld1q_s8(xa); x[a][1] = vld1q_s8(xa + 16);
+			s[a][0] = s[a][1] = u[a][0] = u[a][1] = vdupq_n_s32(0);
+		}
+		P8_GROUP(s, 0, 0, 0); P8_GROUP(s, 1, 0, 1); P8_GROUP(s, 2, 0, 2); P8_GROUP(s, 3, 0, 3);
+		P8_GROUP(u, 4, 1, 0); P8_GROUP(u, 5, 1, 1); P8_GROUP(u, 6, 1, 2); P8_GROUP(u, 7, 1, 3);
+		const int32_t *c0 = sc + (size_t)(2 * J) * 8, *c1 = c0 + 8;
+		const int32x4_t c00 = vld1q_s32(c0), c01 = vld1q_s32(c0 + 4), c10 = vld1q_s32(c1), c11 = vld1q_s32(c1 + 4);
+		const float32x4_t d0 = vld1q_f32(dd + (size_t)(J / 8) * 8), d1 = vld1q_f32(dd + (size_t)(J / 8) * 8 + 4);
+		for (int a = 0; a < NA; a++) {
+			const float32x4_t xv = vdupq_n_f32(xs[(size_t)a * nsb + J]);
+			int32x4_t i0 = vmlaq_s32(vmulq_s32(s[a][0], c00), u[a][0], c10);
+			int32x4_t i1 = vmlaq_s32(vmulq_s32(s[a][1], c01), u[a][1], c11);
+			fa[a][0] = vfmaq_f32(fa[a][0], vcvtq_f32_s32(i0), vmulq_f32(d0, xv));
+			fa[a][1] = vfmaq_f32(fa[a][1], vcvtq_f32_s32(i1), vmulq_f32(d1, xv));
+		}
+	}
+	for (int a = 0; a < NA; a++) { vst1q_f32(out + 8 * a, fa[a][0]); vst1q_f32(out + 8 * a + 4, fa[a][1]); }
+}
+#undef P8_GROUP
 #endif
 
 void q6k_dot_pack8(const void *pack, int n_in, int na, const int8_t *xq, const float *xs, float *out) {
-#if defined(HAKM_AVX2) && defined(__FMA__)
+#if defined(HAKM_PACK8)
 	switch (na) {
 	case 4: q6k_p8_tile(pack, n_in, xq, xs, out, 4); break;
 	case 3: q6k_p8_tile(pack, n_in, xq, xs, out, 3); break;

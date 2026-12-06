@@ -24,6 +24,12 @@
 #include <io.h>
 
 static inline int plat_ncpu(void) { SYSTEM_INFO si; GetSystemInfo(&si); return (int)si.dwNumberOfProcessors; }
+static inline double plat_mono(void) {   /* seconds on a clock that never steps */
+	LARGE_INTEGER t, f;
+	QueryPerformanceCounter(&t);
+	QueryPerformanceFrequency(&f);
+	return (double)t.QuadPart / (double)f.QuadPart;
+}
 static inline void plat_sleep_ms(unsigned ms) { Sleep(ms); }
 static inline int plat_mkdir(const char *p, int mode) { (void)mode; return _mkdir(p); }
 static inline int plat_setenv(const char *k, const char *v) { return _putenv_s(k, v); }
@@ -67,6 +73,7 @@ static inline void *plat_map(const char *path, size_t *size) {
 static inline void plat_unmap(void *base, size_t size) { (void)size; UnmapViewOfFile(base); }
 static inline void plat_willneed(const void *base, size_t size) { (void)base; (void)size; }
 static inline size_t plat_pagesize(void) { SYSTEM_INFO si; GetSystemInfo(&si); return si.dwPageSize; }
+static inline int plat_usage(double *cpu, long *pageins) { (void)cpu; (void)pageins; return -1; }
 /* hakm-train --nice: Windows has classes, not levels; 10 and up is idle */
 static inline int plat_nice(int n) {
 	return SetPriorityClass(GetCurrentProcess(), n >= 10 ? IDLE_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS) ? 0 : -1;
@@ -77,9 +84,24 @@ static inline int plat_nice(int n) {
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
+/* iOS runs no other program, and its SDK does not even declare system():
+   an app that links the engine downloads the model itself */
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#define PLAT_NO_SPAWN 1
+#endif
+#endif
+
 static inline int plat_ncpu(void) { return (int)sysconf(_SC_NPROCESSORS_ONLN); }
+static inline double plat_mono(void) {   /* seconds on a clock that never steps */
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
 static inline void plat_sleep_ms(unsigned ms) { usleep(ms * 1000u); }
 static inline int plat_mkdir(const char *p, int mode) { return mkdir(p, (mode_t)mode); }
 static inline int plat_setenv(const char *k, const char *v) { return setenv(k, v, 1); }
@@ -114,6 +136,16 @@ static inline void plat_unmap(void *base, size_t size) { munmap(base, size); }
    that musl hides behind them. Same hint, one less thing to configure. */
 static inline void plat_willneed(const void *base, size_t size) { (void)posix_madvise((void *)base, size, POSIX_MADV_WILLNEED); }
 static inline size_t plat_pagesize(void) { return (size_t)sysconf(_SC_PAGESIZE); }
+/* the process's cpu seconds so far (every thread, user and system) and the
+   page faults that had to read storage: a turn's share of each says whether
+   its cores were busy and whether the weights had to come back from disk */
+static inline int plat_usage(double *cpu, long *pageins) {
+	struct rusage ru;
+	if (getrusage(RUSAGE_SELF, &ru) != 0) return -1;
+	*cpu = (double)ru.ru_utime.tv_sec + (double)ru.ru_stime.tv_sec + (ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1e6;
+	*pageins = ru.ru_majflt;
+	return 0;
+}
 static inline int plat_nice(int n) { return setpriority(PRIO_PROCESS, 0, n); }
 #endif
 

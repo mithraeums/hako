@@ -315,18 +315,20 @@ static void kv_put(hakm_ctx *c, int l, int pos, const float *k, const float *v) 
 
 /* ── threaded attention ──
  * One GQA attention pass for token-row range [b0,b1) of a batch (each row has
- * its own scores slice in bscores, so rows are independent), or for head range
- * [h0,h1) of a single decode token (each job gets its own att_scores slice).
+ * its own scores slice in bscores, so rows are independent), or for units of
+ * heads of a single decode token (each job gets its own att_scores slice).
  * Both run on the same worker pool the matmuls use. */
 typedef struct {
 	hakm_ctx *c;
 	int l;            /* layer */
 	int b0, b1;       /* batch rows (batch mode) */
-	int h0, h1;       /* heads (decode mode) */
 	int pos0;         /* batch: position of row 0; decode: token position */
 	const float *q;   /* decode: q vector */
 	float *att, *scores; /* decode: output + this job's scores slice */
-	int step;         /* batch: rows b0, b0 + step, ... below b1 */
+	int step;         /* batch: rows b0, b0 + step, ... below b1; decode: heads a unit */
+	int *next;        /* batch: if set, row groups come off this counter instead
+	                     (b0 then only picks the job's scratch slice); decode:
+	                     the units of heads come off it */
 } att_job;
 
 static void att_heads(hakm_ctx *c, int l, int pos, const float *q,
@@ -474,14 +476,15 @@ static void att_group(hakm_ctx *c, int l, int kvh, int pos, int R, int i0, int i
 #endif
 
 /* batch attention: groups of ATT_R rows (rows one by one without HAKM_ATTG,
-   and for the tail of a batch), every step-th group from b0, rows below b1,
-   in job b0's slice of the scratch */
+   and for the tail of a batch), every step-th group from b0 or each next one
+   off the counter, rows below b1, in job b0's slice of the scratch */
 static void att_batch_run(void *arg) {
 	att_job *j = (att_job *)arg;
 	hakm_ctx *c = j->c;
 	int Q = c->q_dim;
 	float *sc = c->bscores + (size_t)j->b0 * att_scratch(c);
-	for (int g = j->b0; g * ATT_R < j->b1; g += j->step) {
+	for (int g = j->next ? __atomic_fetch_add(j->next, 1, __ATOMIC_RELAXED) : j->b0; g * ATT_R < j->b1;
+	     g = j->next ? __atomic_fetch_add(j->next, 1, __ATOMIC_RELAXED) : g + j->step) {
 		int b = g * ATT_R;
 #ifdef HAKM_ATTG
 		if (b + ATT_R <= j->b1) {
@@ -502,47 +505,46 @@ static void att_batch_run(void *arg) {
 	}
 }
 
-/* heads [h0, h1) of a decoded token: with an even group, each kv head's share
-   of the range in one att_group (one row), so its keys are read once for all
-   of those heads */
+/* units of a decoded token's heads off the counter, step heads each, inside
+   one kv head's group: with an even group, each unit is one att_group (one
+   row), so its keys are read once for all of its heads */
 static void att_decode_run(void *arg) {
 	att_job *j = (att_job *)arg;
-#ifdef HAKM_ATTG
 	hakm_ctx *c = j->c;
-	int gs = c->n_heads / c->n_kv_heads;
-	if (!(gs & 1)) {
-		float *blk = j->scores + (size_t)gs * c->max_seq;
-		for (int kvh = j->h0 / gs; kvh * gs < j->h1; kvh++) {
-			int a = j->h0 > kvh * gs ? j->h0 - kvh * gs : 0;
-			int b = j->h1 < (kvh + 1) * gs ? j->h1 - kvh * gs : gs;
-			att_group(c, j->l, kvh, j->pos0, 1, a, b, j->q, j->att, j->scores, blk);
+	int H = c->n_heads, uh = j->step;
+	for (int u = __atomic_fetch_add(j->next, 1, __ATOMIC_RELAXED); u * uh < H;
+	     u = __atomic_fetch_add(j->next, 1, __ATOMIC_RELAXED)) {
+		int h0 = u * uh;
+#ifdef HAKM_ATTG
+		int gs = H / c->n_kv_heads;
+		if (!(gs & 1)) {
+			att_group(c, j->l, h0 / gs, j->pos0, 1, h0 % gs, h0 % gs + uh, j->q, j->att,
+			          j->scores, j->scores + (size_t)gs * c->max_seq);
+			continue;
 		}
-		return;
-	}
 #endif
-	att_heads(j->c, j->l, j->pos0, j->q, j->h0, j->h1, j->att, j->scores);
+		att_heads(c, j->l, j->pos0, j->q, h0, h0 + uh, j->att, j->scores);
+	}
 }
 
-/* attention of the token at pos over positions 0..pos into att: split over
-   heads (an even number each) once the context is deep enough to beat the
-   pool dispatch (~tens of µs), each job with its own att_scores slice */
+/* attention of the token at pos over positions 0..pos into att. Once the
+   context is deep enough to beat the pool dispatch (~tens of µs) the threads
+   take the heads off a counter a unit at a time: a kv head's group, halved
+   while it stays even until there is a unit for each thread. A thread the
+   system slows (an efficiency core) takes fewer, where a fixed share each had
+   the others wait for it. Each job has its own att_scores slice, and a head
+   comes out the same whichever thread takes it */
 static void att_decode(hakm_ctx *c, int l, int pos, const float *q, float *att) {
-	int H = c->n_heads, T = hakm_nthreads();
+	int H = c->n_heads, T = hakm_nthreads(), uh = H / c->n_kv_heads, next = 0;
 	memset(att, 0, (size_t)c->q_dim * sizeof(float));
 	if (pos < 64 || T < 2) T = 1;
+	while (uh % 4 == 0 && H / uh < T) uh /= 2;
+	if (T > H / uh) T = H / uh;
 	if (T > 16) T = 16;
 	att_job aj[16];
-	int per = (H + T - 1) / T, nj = 0;
-	per += per & 1;
-	for (int t = 0; t < T; t++) {
-		int h0 = t * per, h1 = h0 + per;
-		if (h1 > H) h1 = H;
-		if (h0 >= h1) break;
-		aj[nj] = (att_job){ c, l, 0, 0, h0, h1, pos, q, att,
-		                    c->att_scores + (size_t)nj * att_dscratch(c), 0 };
-		nj++;
-	}
-	hakm_parallel(att_decode_run, aj, sizeof(att_job), nj);
+	for (int t = 0; t < T; t++)
+		aj[t] = (att_job){ c, l, 0, 0, pos, q, att, c->att_scores + (size_t)t * att_dscratch(c), uh, &next };
+	hakm_parallel(att_decode_run, aj, sizeof(att_job), T);
 }
 
 /* the routed experts for n rows of xn (already ffn-normed), added into the
@@ -735,15 +737,15 @@ static void batch_layers(hakm_ctx *c, const int *toks, int n) {
 
 		/* 2e. GQA attention — token b attends 0..pos0+b (causal; all batch k/v
 		   already in cache, the loop bound is the mask). Rows are independent
-		   (scores live per-row in bgate) → dealt across the worker pool, every
-		   T-th row to a job: a later row costs more, so contiguous chunks left
-		   the last job with most of the work */
+		   (scores live per-row in bgate) → dealt across the worker pool, a
+		   group of rows at a time off a counter: a later row costs more, and a
+		   thread may run slower, so a fixed share left one job most of the work */
 		{
-			int T = hakm_nthreads();
+			int T = hakm_nthreads(), next = 0;
 			if (T > n) T = n;
 			att_job aj[16];
 			for (int t = 0; t < T; t++)
-				aj[t] = (att_job){ c, l, t, n, 0, 0, pos0, NULL, NULL, NULL, T };
+				aj[t] = (att_job){ c, l, t, n, pos0, NULL, NULL, NULL, T, &next };
 			hakm_parallel(att_batch_run, aj, sizeof(att_job), T);
 		}
 

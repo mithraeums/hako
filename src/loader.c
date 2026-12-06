@@ -6,6 +6,10 @@
 #endif
 
 #include <errno.h>
+#include <pthread.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -90,18 +94,59 @@ const void *mlf2_data(const hakm_model *m, const mlf2_tensor *t) {
 	return m->data + t->data_off;
 }
 
+/* One span of the mapping: hint it (the kernel can then read ahead in big
+   chunks), then touch one byte a page so it is resident even where the hint
+   is a no-op. `volatile` keeps the reads; a plain load here is dead code to
+   the optimizer and the pages never arrive. */
+typedef struct { const unsigned char *base; size_t a, b, step; } pf_span;
+
+static void *pf_touch(void *arg) {
+	const pf_span *s = arg;
+	if (s->b <= s->a) return NULL;
+	plat_willneed(s->base + s->a, s->b - s->a);
+	const volatile unsigned char *p = s->base;
+	unsigned char sink = 0;
+	for (size_t off = s->a; off < s->b; off += s->step) sink ^= p[off];
+	(void)sink;
+	return NULL;
+}
+
 size_t mlf2_prefault(const hakm_model *m) {
 	if (!m->map || !m->map_size) return 0;
-	/* Hint first (the kernel can then read ahead in big chunks), then touch one
-	   byte per page so the mapping is resident even where the hint is a no-op.
-	   `volatile` keeps the read; a plain load here is dead code to the
-	   optimizer and the pages never arrive. */
-	plat_willneed(m->map, m->map_size);
-	const volatile unsigned char *p = m->map;
+	/* Four spans at once. A thread waits on one read at a time and storage
+	   serves several together: cold, on the i3's SSD, 1.9 GB came in 1.85 s
+	   on one thread, 1.28 on two, 0.96 on three and 0.85 on four, the drive's
+	   speed (eight were no faster). A thread that will not start leaves its
+	   span to this one. On Apple systems a new thread runs at the default
+	   QoS, not its creator's, so the three take the caller's: a warm called
+	   from a background queue then yields to the app's own reads as one
+	   thread did. */
+	enum { SPANS = 4 };
+	pthread_attr_t *atp = NULL;
+#ifdef __APPLE__
+	pthread_attr_t at;
+	if (pthread_attr_init(&at) == 0) {
+		pthread_attr_set_qos_class_np(&at, qos_class_self(), 0);
+		atp = &at;
+	}
+#endif
 	size_t step = plat_pagesize();
 	if (step == 0 || step > m->map_size) step = 4096;
-	unsigned char sink = 0;
-	for (size_t off = 0; off < m->map_size; off += step) sink ^= p[off];
-	(void)sink;
+	size_t per = (m->map_size / SPANS + step - 1) / step * step, a = 0;
+	pf_span sp[SPANS];
+	pthread_t th[SPANS];
+	int up[SPANS] = { 0 };
+	for (int i = 0; i < SPANS; i++) {
+		size_t b = i + 1 < SPANS && m->map_size - a > per ? a + per : m->map_size;
+		sp[i] = (pf_span){ m->map, a, b, step };
+		if (i && b > a) up[i] = pthread_create(&th[i], atp, pf_touch, &sp[i]) == 0;
+		a = b;
+	}
+	pf_touch(&sp[0]);
+	for (int i = 1; i < SPANS; i++) {
+		if (up[i]) pthread_join(th[i], NULL);
+		else pf_touch(&sp[i]);
+	}
+	if (atp) pthread_attr_destroy(atp);
 	return m->map_size;
 }

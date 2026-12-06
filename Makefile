@@ -44,7 +44,9 @@ ifneq (,$(shell $(CC) -dM -E - </dev/null 2>/dev/null | grep -cw '_WIN32' | grep
   LDLIBS += -static
 endif
 
-SRC := src/loader.c src/quant.c src/nn.c src/model.c src/bpe.c src/sample.c src/kvcache.c src/models.c src/quantize.c
+# hakm_api.c is the session and the serve loop: hakm --serve runs on it, and
+# so does an app that links libhakm.a (iOS, where nothing may spawn hakm)
+SRC := src/loader.c src/quant.c src/nn.c src/model.c src/bpe.c src/sample.c src/kvcache.c src/models.c src/quantize.c src/hakm_api.c
 # GPU=1: the matmuls on a GPU through OpenCL, loaded at run time (src/gpu.h).
 # Off by default while it is a spike; the release builds do not change.
 DL := $(if $(filter Linux,$(shell uname -s)),-ldl,)
@@ -53,14 +55,12 @@ ifeq ($(GPU),1)
   CFLAGS += -DHAKM_GPU
   LDLIBS += $(DL)
 endif
-# embed API source: OPTIONAL in-process library. The hako-code agent does NOT use
-# this — it spawns the `hakm` CLI as a subprocess. Kept for third-party embedders.
-LIB := $(SRC) src/hakm_api.c
+# the library: the engine plus src/hakm_api.h. On a desktop the hako agent
+# spawns `hakm --serve`; an iOS app links this and calls hakm_serve itself.
+LIB := $(SRC)
 OBJ := $(SRC:.c=.o)
 
-# Static lib — an optional embeddable build (libhakm.a + src/hakm_api.h) for anyone
-# who wants in-process inference. NOT on the agent's path (it spawns `hakm`).
-# Objects carry the engine's own kernel flags.
+# libhakm.a: the same objects, with the engine's own kernel flags
 LIBA      := libhakm.a
 EMBED_OBJ := $(LIB:.c=.o)
 
@@ -79,8 +79,6 @@ hakm: cli/main.c $(SRC)
 	@echo "hakm: ARCH=$(if $(ARCH),$(ARCH),none (portable baseline))"
 	$(CC) $(CFLAGS) -o $@ cli/main.c $(SRC) $(LDLIBS)
 
-# libhakm.a: archive engine + embed API for optional in-process embedding
-# (not used by the agent — it spawns the hakm subprocess).
 $(LIBA): $(EMBED_OBJ)
 	ar rcs $@ $(EMBED_OBJ)
 
@@ -90,7 +88,7 @@ $(LIBA): $(EMBED_OBJ)
 # Test binaries build into build/, out of the way of the source. `make test_attn`
 # and friends still work: each name is an alias for build/<name>.
 B := build
-TESTS := test_attn test_arch test_train test_iloss test_quantize test_kvc test_q8 test_load test_sample test_quant test_kdot test_api
+TESTS := test_attn test_arch test_train test_iloss test_quantize test_kvc test_q8 test_load test_sample test_serve test_threads test_quant test_kdot test_api
 TCFLAGS = -O1 -g -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -pthread $(SAN) $(PLAT_CFLAGS)
 
 $(B):
@@ -134,6 +132,13 @@ $(B)/test_kvc: tests/test_kvc.c src/kvcache.c $(wildcard src/*.h include/*.h) | 
 # the serve loop guard: pure token arrays, no model
 $(B)/test_sample: tests/test_sample.c src/sample.c src/nn.c src/quant.c src/loader.c $(wildcard src/*.h include/*.h) | $(B)
 	$(CC) $(TCFLAGS) $(ARCH) -o $@ tests/test_sample.c src/sample.c src/nn.c src/quant.c src/loader.c -lm -lpthread
+$(B)/test_threads: tests/test_threads.c src/nn.c src/quant.c src/loader.c $(wildcard src/*.h include/*.h) | $(B)
+	$(CC) $(TCFLAGS) $(ARCH) -o $@ tests/test_threads.c src/nn.c src/quant.c src/loader.c -lm -lpthread
+
+# the serve loop as a library: hakm_serve on two streams and hakm_chat, on a
+# tiny model the trainer writes. ASan; $(ARCH) for the release KV cache type.
+$(B)/test_serve: tests/test_serve.c $(LIB) src/train.c src/iloss.c $(wildcard src/*.h include/*.h) | $(B)
+	$(CC) $(TCFLAGS) $(ARCH) -o $@ tests/test_serve.c $(LIB) src/train.c src/iloss.c -lm -lpthread
 
 $(B)/test_q8: tests/test_q8.c src/quant.c $(wildcard src/*.h include/*.h) | $(B)
 	$(CC) $(TCFLAGS) $(ARCH) -o $@ tests/test_q8.c src/quant.c -lm -lpthread
@@ -172,9 +177,12 @@ SAN := $(shell printf 'int main(void){return 0;}\n' | $(CC) -fsanitize=address,u
 # The ASan gates, one command. Built as files, RUN every time: with the run
 # inside the build rule, a second `make test` said "nothing to be done" and
 # tested nothing.
-test: $(B)/test_attn $(B)/test_arch $(B)/test_train $(B)/test_iloss $(B)/test_quantize $(B)/test_kvc $(B)/test_q8 $(B)/test_load $(B)/test_sample werror-check
+test: $(B)/test_attn $(B)/test_arch $(B)/test_train $(B)/test_iloss $(B)/test_quantize $(B)/test_kvc $(B)/test_q8 $(B)/test_load $(B)/test_sample $(B)/test_serve $(B)/test_threads werror-check
 	@[ -n "$(SAN)" ] || echo "test: this compiler has no ASan/UBSan — running the tests without them"
-	@$(B)/test_attn && $(B)/test_arch && $(B)/test_train && $(B)/test_iloss && $(B)/test_quantize && $(B)/test_kvc && $(B)/test_q8 && $(B)/test_load && $(B)/test_sample
+	@$(B)/test_attn && HAKM_THREADS=6 $(B)/test_attn && $(B)/test_arch && $(B)/test_train && $(B)/test_iloss && $(B)/test_quantize && $(B)/test_kvc && $(B)/test_q8 && $(B)/test_load && $(B)/test_sample && $(B)/test_serve
+	@d=$$(HAKM_THREADS=1 $(B)/test_threads) && for t in 2 3 4 6; do [ "$$(HAKM_THREADS=$$t $(B)/test_threads)" = "$$d" ] || \
+		{ echo "test_threads: $$t threads give other bits than 1"; exit 1; }; done && \
+	echo "test_threads: a matmul gives the same bits at 1, 2, 3, 4 and 6 threads"
 
 # hakm's own sources with the release flags and warnings as errors. the tests
 # build without -ffast-math, so they never saw clang call quantize.c's
@@ -189,8 +197,8 @@ werror-check:
 	@echo "run: python3 tools/gguf2mlf.py <model.gguf> $@"
 
 clean:
-	rm -rf hakm hakm-train $(B) $(LIBA) $(EMBED_OBJ) $(OBJ)
-	rm -rf test_quant test_kdot test_api test_kvc test_attn test_arch test_iloss test_quantize test_q8 test_load test_sample *.dSYM
+	rm -rf hakm hakm-train $(B) $(LIBA) libhakm-ios.a $(EMBED_OBJ) $(OBJ)
+	rm -rf test_quant test_kdot test_api test_kvc test_attn test_arch test_iloss test_quantize test_q8 test_load test_sample test_serve *.dSYM
 
 # The NEON paths, compiled for arm64 with warnings as errors. x86 builds never see that
 # code, and v0.0.4's first tag failed on both ARM builders for a missing include.
@@ -213,10 +221,10 @@ arm-check: | $(B)
 	echo "arm-check: test_attn passes on the arm64 path (modelled): a batch gives decode's bits there too"
 	@if printf 'int x;' | $(CC) -mavx2 -mfma -mf16c -x c -c - -o /dev/null 2>/dev/null; then \
 	$(NEON_CC) -pthread -mavx2 -mfma -mf16c -o $(B)/xarch_x86 tests/test_xarch.c src/loader.c src/quant.c src/nn.c -lm -lpthread && \
-	$(NEON_CC) -pthread -DHAKM_NEON_MODEL -D__ARM_NEON -Itests/neon -o $(B)/xarch_neon tests/test_xarch.c src/loader.c src/quant.c src/nn.c -lm -lpthread && \
+	$(NEON_CC) -pthread -DHAKM_NEON_MODEL -D__ARM_NEON -D__ARM_FEATURE_DOTPROD -Itests/neon -o $(B)/xarch_neon tests/test_xarch.c src/loader.c src/quant.c src/nn.c -lm -lpthread && \
 	$(B)/xarch_x86 > $(B)/xarch_x86.txt && $(B)/xarch_neon > $(B)/xarch_neon.txt && cmp -s $(B)/xarch_x86.txt $(B)/xarch_neon.txt || \
-		{ echo "arm-check: attention differs between x86 and arm64 (modelled)"; exit 1; }; \
-	echo "arm-check: attention, softmax and SwiGLU give the same bits on x86 and arm64 (modelled)"; fi
+		{ echo "arm-check: attention or the eight-row packs differ between x86 and arm64 (modelled)"; exit 1; }; \
+	echo "arm-check: attention, softmax, SwiGLU and the eight-row packs give the same bits on x86 and arm64 (modelled)"; fi
 	@if ! printf 'int x;' | $(CC) -target arm64-apple-macos11 -x c -c - -o /dev/null 2>/dev/null; then \
 		echo "arm-check: this compiler cannot target arm64, skipped"; exit 0; fi; \
 	for m in armv8-a armv8.2-a+dotprod; do for f in src/*.c cli/*.c tests/*.c; do \
@@ -224,5 +232,25 @@ arm-check: | $(B)
 			-Iinclude -Isrc -c $$f -o /dev/null || exit 1; done; done; \
 	echo "arm-check: every NEON path compiles for arm64 (armv8-a and +dotprod)"
 
-.PHONY: all clean lib test train arm-check werror-check $(TESTS)
+# iOS runs no other program, so an app there links the engine and calls
+# hakm_serve itself (src/hakm_api.h). `make ios` builds libhakm-ios.a for an
+# iPhone; IOS_CPU=apple-a13 adds the int8 dot (sdot) of an iPhone 11 or
+# later, which the default leaves out so it runs on any 64-bit iPhone.
+# ios-check: the library compiles both ways with warnings as errors (skipped
+# without Xcode's iPhone SDK).
+IOS_MIN ?= 16.0
+IOS_CPU ?=
+IOS_CC = xcrun -sdk iphoneos clang -target arm64-apple-ios$(IOS_MIN)
+IOS_CFLAGS = -O3 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -ffast-math -pthread $(if $(IOS_CPU),-mcpu=$(IOS_CPU),)
+ios: | $(B)
+	@mkdir -p $(B)/ios
+	@for f in $(LIB); do $(IOS_CC) $(IOS_CFLAGS) -c $$f -o $(B)/ios/$$(basename $$f .c).o || exit 1; done
+	xcrun -sdk iphoneos libtool -static -o libhakm-ios.a $(patsubst src/%.c,$(B)/ios/%.o,$(LIB))
+ios-check:
+	@if ! xcrun -sdk iphoneos --show-sdk-path >/dev/null 2>&1; then echo "ios-check: no iPhone SDK, skipped"; exit 0; fi; \
+	for c in "" -mcpu=apple-a13; do for f in $(LIB); do \
+		$(IOS_CC) $(IOS_CFLAGS) $$c -Werror -c $$f -o /dev/null || exit 1; done; done; \
+	echo "ios-check: the library compiles for iPhone (arm64, with and without sdot)"
+
+.PHONY: all clean lib ios ios-check test train arm-check werror-check $(TESTS)
 lib: $(LIBA)

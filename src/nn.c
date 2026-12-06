@@ -251,6 +251,7 @@ typedef struct {
 	const float *axs;                    /* per-32-block scale·Σx, Q4_K min term */
 	int r0, r1, n_in, type; size_t rb;
 	int B, n_out;                        /* batch rows in x/out; out row stride */
+	void *pk; size_t pkcap;              /* the thread's eight-row pack scratch */
 } mm_job;
 
 /* Activations a pass over the weight rows: their int8 rows (n_in bytes each)
@@ -279,7 +280,7 @@ static void mm_worker(void *arg) {
 		   the loops below */
 		int q4 = j->type == MLF2_TYPE_Q4_K;
 		size_t psz = j->B < 4 ? 0 : q4 ? q4k_pack8_size(j->n_in) : q6 ? q6k_pack8_size(j->n_in) : 0;
-		void *pk = psz ? malloc(psz) : NULL;
+		void *pk = !psz ? NULL : psz <= j->pkcap ? j->pk : malloc(psz);
 		if (pk) {
 			float t[32];
 			for (; rstart + 8 <= j->r1; rstart += 8) {
@@ -296,7 +297,7 @@ static void mm_worker(void *arg) {
 					}
 				}
 			}
-			free(pk);
+			if (pk != j->pk) free(pk);
 		}
 		for (int b0 = 0; b0 < j->B; b0 += nb) {
 			int b1 = b0 + nb < j->B ? b0 + nb : j->B;
@@ -373,9 +374,12 @@ int hakm_nthreads(void) {
  * counter. Both sides spin a short while before sleeping on a condvar: a
  * decoded token is ~200 dispatches a few hundred microseconds apart, and a
  * condvar wake for each left the workers waiting 40% of the time. A pool with
- * nothing to do sleeps after POOL_SPIN pauses (well under a millisecond); on
- * the i3, 4096 decoded 34 tok/s against 32 for none and 34 for 16384. */
-#define POOL_SPIN 4096
+ * nothing to do sleeps after POOL_SPIN_US; on the i3, 170 µs (4096 pauses
+ * there) decoded 34 tok/s against 32 for none and 34 for 680 µs. The spin is
+ * timed, not counted: a pause is 140 cycles on the i3 and about 10 on x86
+ * before Skylake, and arm64's yield is a no-op on most cores, so 4096 of them
+ * was another wait on every cpu. */
+#define POOL_SPIN_US 170
 
 typedef struct {
 	pthread_mutex_t lock;
@@ -407,14 +411,25 @@ static inline void cpu_relax(void) {
 #endif
 }
 
+/* one step of a wait that spins POOL_SPIN_US at most: a pause, and every 64th
+   step a look at the clock instead (the first sets the deadline). 0 once the
+   time is up */
+static inline int spin_step(int *spins, double *until) {
+	if (++*spins & 63) { cpu_relax(); return 1; }
+	double now = plat_mono();
+	if (*until == 0) *until = now + POOL_SPIN_US * 1e-6;
+	return now < *until;
+}
+
 static void *mm_pool_worker(void *arg) {
 	intptr_t id = (intptr_t)arg;  /* 1..T-1 */
 	uint64_t seen = 0;
 	for (;;) {
 		uint64_t g;
 		int spins = 0;
+		double until = 0;
 		while ((g = __atomic_load_n(&POOL.gen, __ATOMIC_ACQUIRE)) == seen) {
-			if (++spins < POOL_SPIN) { cpu_relax(); continue; }
+			if (spin_step(&spins, &until)) continue;
 			pthread_mutex_lock(&POOL.lock);
 			POOL.sleepers++;
 			while (__atomic_load_n(&POOL.gen, __ATOMIC_ACQUIRE) == seen && !POOL.shutdown)
@@ -423,7 +438,7 @@ static void *mm_pool_worker(void *arg) {
 			int stop = POOL.shutdown;
 			pthread_mutex_unlock(&POOL.lock);
 			if (stop) return NULL;
-			spins = 0;
+			spins = 0, until = 0;
 		}
 		seen = g;
 		/* the batch was published before gen moved (release), and stays put
@@ -469,8 +484,9 @@ void hakm_parallel(void (*fn)(void *), void *jobs, size_t jsize, int njobs_total
 	fn(jobs);                     /* caller does chunk 0 */
 
 	int spins = 0;
+	double until = 0;
 	while (__atomic_load_n(&POOL.remaining, __ATOMIC_ACQUIRE) > 0) {
-		if (++spins < POOL_SPIN) { cpu_relax(); continue; }
+		if (spin_step(&spins, &until)) continue;
 		pthread_mutex_lock(&POOL.lock);
 		POOL.waiting = 1;
 		while (__atomic_load_n(&POOL.remaining, __ATOMIC_ACQUIRE) > 0)
@@ -490,28 +506,42 @@ static void q_worker(void *arg) {
 		                   j->xs + (size_t)b * (n / 32), j->axs + (size_t)b * (n / 32));
 }
 
-/* one tensor's rows in a thread's share of a matmul_multi */
-typedef struct { const mlf2_tensor *w; const float *bias; float *out; int r0, r1, n_out; } mm_seg;
-typedef struct { mm_job base; int nseg, silu; mm_seg seg[3]; } mm_multi_job;
+/* Rows a chunk of a matmul. The threads take chunks off a shared counter
+   until none are left, so a thread the system slows (an efficiency core,
+   another program on its core) takes fewer, where a fixed share each had the
+   others wait for it at the end of every matmul, some 250 a token. Whole
+   eight-row packs: which rows go by the packs, and so every bit of the
+   result, no longer depends on the thread count. */
+#define MM_CHUNK 64
+
+/* one tensor of a matmul_multi, cut into `chunks` chunks (SwiGLU's up has
+   none of its own: each gate chunk does the same rows of up) */
+typedef struct { const mlf2_tensor *w; const float *bias; float *out; int n_out, chunks; } mm_seg;
+typedef struct { mm_job base; int nseg, silu, total; int *next; mm_seg seg[3]; } mm_multi_job;
+
+static void mm_seg_rows(const mm_multi_job *mj, const mm_seg *sg, int r0, int r1) {
+	mm_job j = mj->base;
+	j.w = sg->w; j.bias = sg->bias; j.out = sg->out;
+	j.r0 = r0; j.r1 = r1; j.n_out = sg->n_out;
+	j.type = (int)sg->w->type; j.rb = quant_row_bytes(j.type, j.n_in);
+	mm_worker(&j);
+}
 
 static void mm_multi_worker(void *arg) {
 	mm_multi_job *mj = (mm_multi_job *)arg;
-	for (int k = 0; k < mj->nseg; k++) {
+	for (;;) {
+		int c = __atomic_fetch_add(mj->next, 1, __ATOMIC_RELAXED), k = 0;
+		if (c >= mj->total) break;
+		while (c >= mj->seg[k].chunks) c -= mj->seg[k++].chunks;
 		const mm_seg *sg = &mj->seg[k];
-		if (sg->r0 >= sg->r1) continue;
-		mm_job j = mj->base;
-		j.w = sg->w; j.bias = sg->bias; j.out = sg->out;
-		j.r0 = sg->r0; j.r1 = sg->r1; j.n_out = sg->n_out;
-		j.type = (int)sg->w->type; j.rb = quant_row_bytes(j.type, j.n_in);
-		mm_worker(&j);
-	}
-	if (mj->silu) {   /* the thread's own rows of both, once both are done */
-		const mm_seg *g = &mj->seg[0], *u = &mj->seg[1];
-		for (int b = 0; b < mj->base.B; b++) {
-			float *gr = g->out + (size_t)b * g->n_out;
-			const float *ur = u->out + (size_t)b * u->n_out;
-			silu_mul(gr + g->r0, ur + g->r0, g->r1 - g->r0);
-		}
+		int r0 = c * MM_CHUNK, r1 = r0 + MM_CHUNK < sg->n_out ? r0 + MM_CHUNK : sg->n_out;
+		mm_seg_rows(mj, sg, r0, r1);
+		if (!mj->silu) continue;
+		/* the same rows of up, then SwiGLU on them */
+		const mm_seg *u = &mj->seg[1];
+		mm_seg_rows(mj, u, r0, r1);
+		for (int b = 0; b < mj->base.B; b++)
+			silu_mul(sg->out + (size_t)b * sg->n_out + r0, u->out + (size_t)b * u->n_out + r0, r1 - r0);
 	}
 }
 
@@ -522,6 +552,7 @@ static int mm_quantized(int type) {
 /* the int8 activations, kept between calls: the pool is one per process and
    never nested, so one caller at a time uses them */
 static int8_t *MM_XQ; static float *MM_XS, *MM_AXS; static size_t MM_XCAP;
+static void *MM_PK[MM_MAXT]; static size_t MM_PKCAP;
 
 static void mm_cpu(int n, float *const *outs, const mlf2_tensor *const *ws, const float *const *biases,
                    const int *n_outs, const float *x, const hakm_model *m, int n_in, int B, int silu) {
@@ -559,23 +590,36 @@ static void mm_cpu(int n, float *const *outs, const mlf2_tensor *const *ws, cons
 		xqp = MM_XQ; xsp = MM_XS; axsp = MM_AXS;
 	}
 
-	mm_multi_job jb[MM_MAXT];
-	int nt = 0;
-	for (int t = 0; t < T; t++) {
-		mm_multi_job *mj = &jb[nt];
-		mj->base = (mm_job){ m, NULL, x, NULL, NULL, xqp, xsp, axsp, 0, 0, n_in, 0, 0, B, 0 };
-		mj->nseg = n; mj->silu = silu;
-		int any = 0;
-		for (int k = 0; k < n; k++) {
-			int per = (n_outs[k] + T - 1) / T, r0 = t * per, r1 = r0 + per;
-			if (r1 > n_outs[k]) r1 = n_outs[k];
-			if (r0 > r1) r0 = r1;
-			mj->seg[k] = (mm_seg){ ws[k], biases ? biases[k] : NULL, outs[k], r0, r1, n_outs[k] };
-			any |= r0 < r1;
-		}
-		if (any) nt++;
+	mm_seg seg[3];
+	int total = 0, next = 0;
+	for (int k = 0; k < n; k++) {
+		int ch = silu && k == 1 ? 0 : (n_outs[k] + MM_CHUNK - 1) / MM_CHUNK;
+		seg[k] = (mm_seg){ ws[k], biases ? biases[k] : NULL, outs[k], n_outs[k], ch };
+		total += ch;
 	}
-	hakm_parallel(mm_multi_worker, jb, sizeof(mm_multi_job), nt);
+	if (T > total) T = total;
+
+	/* each thread's pack scratch, kept between calls like the activations
+	   (without it, a pack is malloc'd a chunk) */
+	size_t psz = 0;
+	for (int k = 0; B >= 4 && k < n; k++) {
+		int ty = (int)ws[k]->type;
+		size_t p = ty == MLF2_TYPE_Q4_K ? q4k_pack8_size(n_in) : ty == MLF2_TYPE_Q6_K ? q6k_pack8_size(n_in) : 0;
+		if (p > psz) psz = p;
+	}
+	if (psz > MM_PKCAP) {
+		int ok = 1;
+		for (int t = 0; t < MM_MAXT; t++) { free(MM_PK[t]); MM_PK[t] = malloc(psz); ok &= MM_PK[t] != NULL; }
+		MM_PKCAP = ok ? psz : 0;
+	}
+
+	mm_multi_job jb[MM_MAXT];
+	for (int t = 0; t < T; t++) {
+		jb[t].base = (mm_job){ m, NULL, x, NULL, NULL, xqp, xsp, axsp, 0, 0, n_in, 0, 0, B, 0, MM_PK[t], MM_PKCAP };
+		jb[t].nseg = n; jb[t].silu = silu; jb[t].total = total; jb[t].next = &next;
+		memcpy(jb[t].seg, seg, sizeof seg);
+	}
+	hakm_parallel(mm_multi_worker, jb, sizeof(mm_multi_job), T);
 }
 
 void matmul_multi(int n, float *const *outs, const mlf2_tensor *const *ws, const float *const *biases,

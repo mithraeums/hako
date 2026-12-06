@@ -9,6 +9,7 @@
 #include <string.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include "plat.h"
 
@@ -89,22 +90,42 @@ static int fill_header(kvc_header *h, const hakm_ctx *c, const char *model_path,
 	return 0;
 }
 
+/* The file name is the key: everything the header will re-check. A prefix
+   entry's key has its tokens in it; the live one (kvc_save_live) is one file
+   per model, so its key stops at the layout. */
+static int entry_path(char *out, size_t cap, const kvc_header *h, int live) {
+	out[0] = '\0';
+	char dir[1024];
+	if (cache_dir(dir, sizeof(dir)) != 0) return 0;
+	uint64_t k = fnv1a(&h->model_size, sizeof(h->model_size), 1469598103934665603ull);
+	k = fnv1a(&h->model_mtime, sizeof(h->model_mtime), k);
+	k = fnv1a(&h->n_layers,    sizeof(h->n_layers),    k);
+	k = fnv1a(&h->kv_dim,      sizeof(h->kv_dim),      k);
+	k = fnv1a(&h->elem_size,   sizeof(h->elem_size),   k);
+	if (!live) k = fnv1a(&h->tok_hash, sizeof(h->tok_hash), k);
+	int w = live ? snprintf(out, cap, "%s/%016llx.live.kvc", dir, (unsigned long long)k)
+	             : snprintf(out, cap, "%s/%016llx.kvc", dir, (unsigned long long)k);
+	if (w < 0 || (size_t)w >= cap) { out[0] = '\0'; return 0; }
+	return 1;
+}
+
 int kvc_path(char *out, size_t cap, const hakm_ctx *c, const char *model_path,
              const int *toks, int n) {
 	out[0] = '\0';
 	kvc_header h;
-	char dir[1024];
-	if (fill_header(&h, c, model_path, toks, n) != 0 || cache_dir(dir, sizeof(dir)) != 0) return 0;
-	/* The file name is the key: everything the header will re-check. */
-	uint64_t k = fnv1a(&h.model_size, sizeof(h.model_size), 1469598103934665603ull);
-	k = fnv1a(&h.model_mtime, sizeof(h.model_mtime), k);
-	k = fnv1a(&h.n_layers,    sizeof(h.n_layers),    k);
-	k = fnv1a(&h.kv_dim,      sizeof(h.kv_dim),      k);
-	k = fnv1a(&h.elem_size,   sizeof(h.elem_size),   k);
-	k = fnv1a(&h.tok_hash,    sizeof(h.tok_hash),    k);
-	int w = snprintf(out, cap, "%s/%016llx.kvc", dir, (unsigned long long)k);
-	if (w < 0 || (size_t)w >= cap) { out[0] = '\0'; return 0; }
-	return 1;
+	if (fill_header(&h, c, model_path, toks, n) != 0) return 0;
+	return entry_path(out, cap, &h, 0);
+}
+
+/* the same model, element type and layout: everything but the tokens */
+static int same_layout(const kvc_header *got, const kvc_header *want) {
+	return memcmp(got->magic, KVC_MAGIC, 4) == 0
+	    && got->version     == KVC_VERSION
+	    && got->n_layers    == want->n_layers
+	    && got->kv_dim      == want->kv_dim
+	    && got->elem_size   == want->elem_size
+	    && got->model_size  == want->model_size
+	    && got->model_mtime == want->model_mtime;
 }
 
 /* Bytes of one K (or V) block: n_layers × n_prefix × kv_dim elements.
@@ -128,6 +149,24 @@ static int too_big(size_t block) {
 	return cap && mb > cap;
 }
 
+/* Rows [0..p) of every head, K then V, straight into each head's run of the
+   live cache, from a file that holds `stored` rows a head (the rest skipped).
+   Any short read leaves the cache partly written, so nothing is trusted until
+   the whole file landed: the caller leaves pos at 0 on failure and the
+   prefill overwrites it all. */
+static int read_rows(hakm_ctx *c, FILE *f, int stored, int p) {
+	size_t span = (size_t)p * c->head_dim * sizeof(hakm_kv_t);
+	long skip = (long)((size_t)(stored - p) * c->head_dim * sizeof(hakm_kv_t));
+	int ok = 1;
+	for (int kv = 0; kv < 2; kv++)
+		for (int l = 0; ok && l < c->n_layers; l++)
+			for (int h = 0; ok && h < c->n_kv_heads; h++) {
+				hakm_kv_t *dst = (kv ? c->v_cache : c->k_cache) + hakm_kv_off(c, l, h);
+				ok = fread(dst, 1, span, f) == span && (!skip || fseek(f, skip, SEEK_CUR) == 0);
+			}
+	return ok;
+}
+
 int kvc_load(hakm_ctx *c, const char *model_path, const int *toks, int n) {
 	if (!kvc_enabled() || n <= 0 || n > c->max_seq) return 0;
 	char path[1200];
@@ -138,14 +177,8 @@ int kvc_load(hakm_ctx *c, const char *model_path, const int *toks, int n) {
 	kvc_header want, got;
 	fill_header(&want, c, model_path, toks, n);
 	int ok = fread(&got, sizeof(got), 1, f) == 1
-	      && memcmp(got.magic, KVC_MAGIC, 4) == 0
-	      && got.version   == KVC_VERSION
-	      && got.n_layers  == want.n_layers
-	      && got.kv_dim    == want.kv_dim
-	      && got.elem_size == want.elem_size
+	      && same_layout(&got, &want)
 	      && got.n_prefix  == want.n_prefix
-	      && got.model_size  == want.model_size
-	      && got.model_mtime == want.model_mtime
 	      && got.tok_hash    == want.tok_hash;
 	size_t bb = 0;
 	if (ok) ok = block_bytes(&got, &bb) == 0;
@@ -154,49 +187,74 @@ int kvc_load(hakm_ctx *c, const char *model_path, const int *toks, int n) {
 	if (ok) ok = stored && fread(stored, sizeof(int), (size_t)n, f) == (size_t)n
 	          && memcmp(stored, toks, (size_t)n * sizeof(int)) == 0;
 	free(stored);
-
-	/* Each head's rows straight into its run of the live cache. Any short read
-	   leaves the cache partly written, so nothing is trusted until the whole
-	   file landed: pos stays 0 on failure and the prefill overwrites it all. */
-	size_t span = (size_t)n * c->head_dim * sizeof(hakm_kv_t);
-	for (int l = 0; ok && l < c->n_layers; l++)
-		for (int h = 0; ok && h < c->n_kv_heads; h++)
-			ok = fread(c->k_cache + hakm_kv_off(c, l, h), 1, span, f) == span;
-	for (int l = 0; ok && l < c->n_layers; l++)
-		for (int h = 0; ok && h < c->n_kv_heads; h++)
-			ok = fread(c->v_cache + hakm_kv_off(c, l, h), 1, span, f) == span;
+	ok = ok && read_rows(c, f, n, n);
 	fclose(f);
 	if (!ok) { c->pos = 0; return 0; }
 	c->pos = n;
 	return n;
 }
 
-int kvc_save(const hakm_ctx *c, const char *model_path, const int *toks, int n) {
-	if (!kvc_enabled() || n <= 0 || n > c->pos) return -1;
-	char path[1200], tmp[1240];
-	if (!kvc_path(path, sizeof(path), c, model_path, toks, n)) return -1;
-	kvc_header h;
-	if (fill_header(&h, c, model_path, toks, n) != 0) return -1;
+int kvc_load_live(hakm_ctx *c, const char *model_path, const int *toks, int n) {
+	if (!kvc_enabled() || n <= 0) return 0;
+	char path[1200];
+	kvc_header want, got;
+	if (fill_header(&want, c, model_path, toks, n) != 0 || !entry_path(path, sizeof(path), &want, 1)) return 0;
+	FILE *f = fopen(path, "rb");
+	if (!f) return 0;
+	size_t bb = 0;
+	int ok = fread(&got, sizeof(got), 1, f) == 1 && same_layout(&got, &want)
+	      && got.n_prefix >= 1 && got.n_prefix <= (uint32_t)c->max_seq && block_bytes(&got, &bb) == 0;
+	int m = ok ? (int)got.n_prefix : 0, p = 0;
+	/* the stored tokens must hash to the header's: a file cut or scribbled
+	   in its token list is a miss, not a prefix that claims the wrong rows */
+	int *stored = ok ? malloc((size_t)m * sizeof(int)) : NULL;
+	ok = stored && fread(stored, sizeof(int), (size_t)m, f) == (size_t)m
+	  && fnv1a(stored, (size_t)m * sizeof(int), 1469598103934665603ull) == got.tok_hash;
+	while (ok && p < m && p < n && stored[p] == toks[p]) p++;
+	free(stored);
+	ok = ok && p > 0 && read_rows(c, f, m, p);
+	fclose(f);
+	if (!ok) { c->pos = 0; return 0; }
+	c->pos = p;
+	return p;
+}
+
+/* Whole file or nothing: readers only ever see the renamed result. */
+static int write_entry(const hakm_ctx *c, const char *path, const kvc_header *h, const int *toks, int n) {
+	char tmp[1240];
 	size_t bb;
-	if (block_bytes(&h, &bb) != 0 || too_big(bb)) return -1;
+	if (block_bytes(h, &bb) != 0 || too_big(bb)) return -1;
 	snprintf(tmp, sizeof(tmp), "%s.%ld.tmp", path, (long)getpid());
 	FILE *f = fopen(tmp, "wb");
 	if (!f) return -1;
 
-	int ok = fwrite(&h, sizeof(h), 1, f) == 1
+	int ok = fwrite(h, sizeof(*h), 1, f) == 1
 	      && fwrite(toks, sizeof(int), (size_t)n, f) == (size_t)n;
 	size_t span = (size_t)n * c->head_dim * sizeof(hakm_kv_t);
-	for (int l = 0; ok && l < c->n_layers; l++)
-		for (int h = 0; ok && h < c->n_kv_heads; h++)
-			ok = fwrite(c->k_cache + hakm_kv_off(c, l, h), 1, span, f) == span;
-	for (int l = 0; ok && l < c->n_layers; l++)
-		for (int h = 0; ok && h < c->n_kv_heads; h++)
-			ok = fwrite(c->v_cache + hakm_kv_off(c, l, h), 1, span, f) == span;
+	for (int kv = 0; kv < 2; kv++)
+		for (int l = 0; ok && l < c->n_layers; l++)
+			for (int hd = 0; ok && hd < c->n_kv_heads; hd++)
+				ok = fwrite((kv ? c->v_cache : c->k_cache) + hakm_kv_off(c, l, hd), 1, span, f) == span;
 	ok = (fclose(f) == 0) && ok;
-	/* Whole file or nothing: readers only ever see the renamed result. */
 	if (!ok || plat_rename(tmp, path) != 0) { unlink(tmp); return -1; }
 	kvc_evict(path);      /* keep the directory bounded; this entry is exempt */
 	return 0;
+}
+
+int kvc_save(const hakm_ctx *c, const char *model_path, const int *toks, int n) {
+	if (!kvc_enabled() || n <= 0 || n > c->pos) return -1;
+	char path[1200];
+	kvc_header h;
+	if (fill_header(&h, c, model_path, toks, n) != 0 || !entry_path(path, sizeof(path), &h, 0)) return -1;
+	return write_entry(c, path, &h, toks, n);
+}
+
+int kvc_save_live(const hakm_ctx *c, const char *model_path, const int *toks, int n) {
+	if (!kvc_enabled() || n <= 0 || n > c->pos) return -1;
+	char path[1200];
+	kvc_header h;
+	if (fill_header(&h, c, model_path, toks, n) != 0 || !entry_path(path, sizeof(path), &h, 1)) return -1;
+	return write_entry(c, path, &h, toks, n);
 }
 
 /* Keep the cache directory under a budget, oldest first.
@@ -210,12 +268,12 @@ int kvc_save(const hakm_ctx *c, const char *model_path, const int *toks, int n) 
    we know is wanted. HAKM_KV_DIR_MAX_MB overrides; 0 disables eviction. */
 #define KVC_DIR_MAX_MB_DEFAULT 1024ULL
 #define KVC_EVICT_MAX 256
+#define KVC_TMP_STALE_S 600   /* a write takes seconds; one this old was cut off */
 
 void kvc_evict(const char *keep)
 {
 	const char *e = getenv("HAKM_KV_DIR_MAX_MB");
 	unsigned long long budget_mb = e ? strtoull(e, NULL, 10) : KVC_DIR_MAX_MB_DEFAULT;
-	if (budget_mb == 0) return;
 	unsigned long long budget = budget_mb * 1048576ULL;
 
 	char dir[1024];
@@ -223,18 +281,24 @@ void kvc_evict(const char *keep)
 	DIR *d = opendir(dir);
 	if (!d) return;
 
-	struct ent { char path[1200]; unsigned long long size; long long mtime; };
+	struct ent { char path[1300]; unsigned long long size; long long mtime; };   /* as the scan's path */
 	static struct ent ents[KVC_EVICT_MAX];
 	int n = 0;
 	unsigned long long total = 0;
+	time_t now = time(NULL);
 	struct dirent *de;
 	while ((de = readdir(d)) != NULL && n < KVC_EVICT_MAX) {
 		size_t l = strlen(de->d_name);
-		if (l < 5 || strcmp(de->d_name + l - 4, ".kvc") != 0) continue;
-		char path[1200];
+		/* a write the process never finished (killed, or an iOS app suspended
+		   mid-save) leaves its .tmp, as big as the entry, and nothing else
+		   would ever delete it. budget 0 keeps entries, not these */
+		int tmp = l > 4 && strcmp(de->d_name + l - 4, ".tmp") == 0 && strstr(de->d_name, ".kvc.") != NULL;
+		if (!tmp && (l < 5 || strcmp(de->d_name + l - 4, ".kvc") != 0)) continue;
+		char path[1300];   /* the dir (under 1024), a slash, a name of up to 255 */
 		if ((size_t)snprintf(path, sizeof(path), "%s/%s", dir, de->d_name) >= sizeof(path)) continue;
 		struct stat st;
 		if (stat(path, &st) != 0) continue;
+		if (tmp) { if (now - st.st_mtime > KVC_TMP_STALE_S) unlink(path); continue; }
 		if (keep && strcmp(path, keep) == 0) { total += (unsigned long long)st.st_size; continue; }
 		snprintf(ents[n].path, sizeof(ents[n].path), "%s", path);
 		ents[n].size  = (unsigned long long)st.st_size;
@@ -243,7 +307,7 @@ void kvc_evict(const char *keep)
 		n++;
 	}
 	closedir(d);
-	if (total <= budget) return;
+	if (budget_mb == 0 || total <= budget) return;
 
 	/* oldest first; n is tiny, so an insertion sort is the whole story */
 	for (int i = 1; i < n; i++) {
@@ -266,8 +330,8 @@ int kvc_for_model(unsigned long long size, unsigned long long mtime, int remove)
 	while ((de = readdir(d)) != NULL) {
 		size_t l = strlen(de->d_name);
 		if (l < 5 || strcmp(de->d_name + l - 4, ".kvc") != 0) continue;
-		char path[1200];
-		snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+		char path[1300];   /* the dir (under 1024), a slash, a name of up to 255 */
+		if ((size_t)snprintf(path, sizeof(path), "%s/%s", dir, de->d_name) >= sizeof(path)) continue;   /* a name cut short could be another file */
 		FILE *f = fopen(path, "rb");
 		if (!f) continue;
 		kvc_header h;

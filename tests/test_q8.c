@@ -133,7 +133,7 @@ int main(void) {
 		}
 		for (int kind = 0; kind < 2; kind++) {
 			size_t psz = kind ? q6k_pack8_size(n) : q4k_pack8_size(n);
-			if (!psz) { printf("  skip q%dk_pack8 (no AVX2+FMA here)\n", kind ? 6 : 4); continue; }
+			if (!psz) { printf("  skip q%dk_pack8 (no AVX2+FMA or sdot here)\n", kind ? 6 : 4); continue; }
 			void *pk = malloc(psz);
 			const unsigned char *rows = kind ? w6 : w4;
 			size_t rb = kind ? rb6 : rb4;

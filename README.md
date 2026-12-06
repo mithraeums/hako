@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.11-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.11"/></a>
+  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.12-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.12"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/deps-libc%20%2B%20libm%20%2B%20pthread-ece7da?style=flat-square&labelColor=14130f" alt="deps"/>
   <img src="https://img.shields.io/badge/runtime-no%20llama.cpp%20%C2%B7%20no%20ollama-ece7da?style=flat-square&labelColor=14130f" alt="no llama.cpp / no ollama"/>
@@ -159,10 +159,13 @@ Flags: `-n` new-tokens · `-t` temp (0 = greedy) · `-p` top_p · `-k` top_k ·
    - `quant.c`: Q4_K / Q6_K / Q8_0 dequant + **int8 dots** (quantize the
      activation to int8 once, dot straight against the weights; weights stay
      exact). Batches pack eight rows so each register lane is one row, made once a
-     matmul from the mapped file, never a second copy of the model. AVX2-FMA, NEON
-     (with and without sdot) and plain C, the NEON dots giving plain C's bits.
+     matmul from the mapped file, never a second copy of the model: AVX2-FMA, and
+     arm64's sdot with AVX2's bits. One-row dots in AVX2-FMA, NEON (with and
+     without sdot) and plain C, the NEON ones giving plain C's bits.
    - `nn.c`: rmsnorm, softmax and SwiGLU on a vector exp, **NeoX rope**, matmul,
      and a generic `hakm_parallel` worker pool that spins briefly before it sleeps.
+     A matmul's threads take 64-row chunks off a counter, so a slowed thread holds
+     nobody up and the bits do not depend on the thread count.
    - `model.c`: one forward pass for every file (features come from the file, not
      the arch name): **GQA**, q/k norm, QKV bias, routed experts, an f16 KV cache
      kept head by head, lm_head (tied on 3B, `output.weight` on 7B+). Attention
@@ -171,7 +174,9 @@ Flags: `-n` new-tokens · `-t` temp (0 = greedy) · `-p` top_p · `-k` top_k ·
      read in one batch gives the logits of one read token by token, to the bit.
    - `bpe.c`: Qwen2 byte-level BPE (GPT2 byte map + rank-greedy merges).
    - `cli/main.c`: the `hakm` CLI: one-shot, `--raw`, chat REPL, `--chat-stdin`,
-     and the resident `--serve` loop.
+     and `--serve`.
+   - `hakm_api.c`: the session and the resident serve loop, the one `--serve`
+     runs and `libhakm.a` carries.
 
 3. **Serve loop**: `--serve` is a resident framed-request loop. Each request's
    rendered conversation is prefix-matched against the KV-cached tokens; rollback
@@ -179,7 +184,12 @@ Flags: `-n` new-tokens · `-t` temp (0 = greedy) · `-p` top_p · `-k` top_k ·
    warm turns in seconds instead of re-prefilling the whole system prompt every
    turn. Optional per-request temperature (greedy on tool turns) and token cap.
    SIGUSR1 stops the turn in flight and keeps the process and its cache, and a
-   reply that loops is cut back to its first copy.
+   reply that loops is cut back to its first copy. The loop is a library call
+   too (`hakm_serve` in `src/hakm_api.h`, on any two streams): where nothing may
+   spawn hakm, as on iOS, an app links `libhakm.a` (`make ios` for an iPhone)
+   and serves the same wire, the same replies, in its own process. An app the
+   system may close between turns calls `hakm_session_save` first, and the
+   next launch picks the conversation up from disk instead of reading it again.
 
 <p align="center"><sub><b>—— IV ——</b></sub></p>
 
@@ -227,6 +237,11 @@ machine:
 - **Warm agent turns ~3 to 5 s** (were 5+ minutes): `--serve` keeps the model
   resident and reuses the KV prefix, so only the new tail prefills.
 - **7B (`hako-koi`) runs on an 8 GB machine**: ~4 tok/s writing, RSS ~4.4 GB.
+- **On an iPhone 12 Pro Max** (A14, linked into the app): `hako-sho` writes 12
+  to 12.8 tok/s on all six cores (9 to 9.6 on the two fast ones) and reads a
+  prompt at 45 tok/s on six (22 to 30 on two), in about 140 MB of app memory,
+  since the weights are mapped from the file, not copied. When the phone has
+  taken them back, they come in from storage in about 1.6 s.
 
 Honest framing: the `tok/s` print **splits prefill from decode** rather than
 blending them, and every number above is warm, same file, same machine.
@@ -235,8 +250,16 @@ blending them, and every number above is warm, same file, same machine.
 
 ## Change Log
 
-### Latest: engine v0.0.11 (and v0.0.10, v0.0.9)
+### Latest: engine v0.0.12 (and v0.0.11, v0.0.10)
 
+- **The serve loop as a library**: `hakm_serve` speaks `--serve`'s wire on any
+  two streams, so an app that cannot start hakm (iOS) links the engine and
+  serves the same replies, with the same cache reuse, stop and loop guard.
+  `make ios` builds it for an iPhone, and `hakm_session_save` keeps the
+  conversation on disk when the phone closes the app.
+- **A phone reads prompts three to four times as fast**: arm64 has x86's
+  eight-row batch kernels, to the bit, and the threads take work off a counter,
+  so an iPhone's efficiency cores add to a turn instead of holding it up.
 - **A stop keeps the engine warm**: `--serve` ends a turn on SIGUSR1 and keeps
   the process and its cache, so a stopped turn no longer costs a re-read of the
   whole chat.
@@ -272,8 +295,6 @@ Earlier versions, and the full detail: [CHANGELOG.md](CHANGELOG.md).
 
 ## Known gaps
 
-- **arm64 speed is unmeasured:** the NEON paths are held to x86's bits and pass
-  `make test` on real arm64, but are not timed on arm64 hardware.
 - **Tokenizer pretokenizer is simplified** (whitespace-delimited; merges, symbols and special
   tokens are correct), so digit and punctuation runs can split differently from the reference.
 
@@ -295,7 +316,7 @@ src/models.c       hakm list / pull / rm: the model store
 src/train.c        the trainer: backward pass, AdamW, BPE training, MLF2 out
 src/iloss.c        a trainer model's loss in integers, the same to the bit on every machine
 src/plat.h         the few calls POSIX and Windows spell differently (mmap, mkdir, rename, cores)
-src/hakm_api.c     optional in-process library (libhakm.a); not the agent's path
+src/hakm_api.c     the session and the serve loop (--serve, hakm_serve, hakm_chat); libhakm.a
 cli/main.c         the hakm CLI: one-shot / raw / REPL / --chat-stdin / --serve
 cli/train.c        hakm-train, the training loop (make train)
 include/mlf2.h     the native container format

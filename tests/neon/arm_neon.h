@@ -40,7 +40,32 @@ static inline int32x4_t vdotq_s32(int32x4_t a, int8x16_t b, int8x16_t c) {
 	NE_MAP(int32x4_t, 4, (int32_t)((uint32_t)a.v[i] + (uint32_t)(b.v[4 * i] * c.v[4 * i] + b.v[4 * i + 1] * c.v[4 * i + 1]
 	                                                   + b.v[4 * i + 2] * c.v[4 * i + 2] + b.v[4 * i + 3] * c.v[4 * i + 3])));
 }
+/* by element: every lane of b against the four bytes of c's lane l */
+#define vdotq_laneq_s32(a, b, c, l) ne_dot_lane((a), (b), (c), (l))
+static inline int32x4_t ne_dot_lane(int32x4_t a, int8x16_t b, int8x16_t c, int l) {
+	NE_MAP(int32x4_t, 4, (int32_t)((uint32_t)a.v[i] + (uint32_t)(b.v[4 * i] * c.v[4 * l] + b.v[4 * i + 1] * c.v[4 * l + 1]
+	                                                   + b.v[4 * i + 2] * c.v[4 * l + 2] + b.v[4 * i + 3] * c.v[4 * l + 3])));
+}
 #endif
+
+/* what the eight-row packs need: 32- and 64-bit lanes, their transposing
+   pairs (trn1 takes the even lanes of a and b in turn, trn2 the odd), stores
+   and the int32 multiplies */
+typedef struct { uint32_t v[4]; } uint32x4_t;
+typedef struct { uint64_t v[2]; } uint64x2_t;
+static inline uint32x4_t vreinterpretq_u32_u8(uint8x16_t a)  { uint32x4_t r; memcpy(r.v, a.v, 16); return r; }
+static inline uint32x4_t vreinterpretq_u32_s8(int8x16_t a)   { uint32x4_t r; memcpy(r.v, a.v, 16); return r; }
+static inline uint8x16_t vreinterpretq_u8_u32(uint32x4_t a)  { uint8x16_t r; memcpy(r.v, a.v, 16); return r; }
+static inline uint64x2_t vreinterpretq_u64_u32(uint32x4_t a) { uint64x2_t r; memcpy(r.v, a.v, 16); return r; }
+static inline uint32x4_t vreinterpretq_u32_u64(uint64x2_t a) { uint32x4_t r; memcpy(r.v, a.v, 16); return r; }
+static inline uint32x4_t vtrn1q_u32(uint32x4_t a, uint32x4_t b) { uint32x4_t r = { { a.v[0], b.v[0], a.v[2], b.v[2] } }; return r; }
+static inline uint32x4_t vtrn2q_u32(uint32x4_t a, uint32x4_t b) { uint32x4_t r = { { a.v[1], b.v[1], a.v[3], b.v[3] } }; return r; }
+static inline uint64x2_t vtrn1q_u64(uint64x2_t a, uint64x2_t b) { uint64x2_t r = { { a.v[0], b.v[0] } }; return r; }
+static inline uint64x2_t vtrn2q_u64(uint64x2_t a, uint64x2_t b) { uint64x2_t r = { { a.v[1], b.v[1] } }; return r; }
+static inline void       vst1q_u8(uint8_t *p, uint8x16_t a) { memcpy(p, a.v, 16); }
+static inline int32x4_t  vld1q_s32(const int32_t *p) { int32x4_t r; memcpy(r.v, p, 16); return r; }
+static inline int32x4_t  vmulq_s32(int32x4_t a, int32x4_t b) { NE_MAP(int32x4_t, 4, (int32_t)((uint32_t)a.v[i] * (uint32_t)b.v[i])); }
+static inline int32x4_t  vmlaq_s32(int32x4_t a, int32x4_t b, int32x4_t c) { NE_MAP(int32x4_t, 4, (int32_t)((uint32_t)a.v[i] + (uint32_t)b.v[i] * (uint32_t)c.v[i])); }
 
 /* floats: fused multiply-add is one rounding (fmaf), pairwise add takes
    neighbours of a then of b */
@@ -106,6 +131,7 @@ static inline float       vmaxvq_f32(float32x4_t a) { float m = a.v[0]; for (int
 static inline float32x4_t vfmsq_f32(float32x4_t a, float32x4_t b, float32x4_t c) { NE_MAP(float32x4_t, 4, fmaf(-b.v[i], c.v[i], a.v[i])); }
 static inline float32x4_t vrndnq_f32(float32x4_t a) { NE_MAP(float32x4_t, 4, nearbyintf(a.v[i])); }
 static inline int32x4_t   vcvtq_s32_f32(float32x4_t a) { NE_MAP(int32x4_t, 4, (int32_t)a.v[i]); }
+static inline float32x4_t vcvtq_f32_s32(int32x4_t a) { NE_MAP(float32x4_t, 4, (float)a.v[i]); }
 #define vshlq_n_s32(a, n) ne_shl_s32((a), (n))
 static inline int32x4_t   ne_shl_s32(int32x4_t a, int n) { NE_MAP(int32x4_t, 4, (int32_t)((uint32_t)a.v[i] << n)); }
 static inline int32x4_t   vreinterpretq_s32_f32(float32x4_t a) { int32x4_t r; memcpy(r.v, a.v, 16); return r; }

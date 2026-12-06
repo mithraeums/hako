@@ -32,6 +32,16 @@ int kvc_load(hakm_ctx *c, const char *model_path, const int *toks, int n);
  * success, -1 if the cache could not be written (disk is optional). */
 int kvc_save(const hakm_ctx *c, const char *model_path, const int *toks, int n);
 
+/* The live conversation, for a process the OS may end between turns (an iOS
+ * app in the background): one file per model, <key>.live.kvc, replaced by
+ * each save. kvc_load_live restores the longest run of its tokens that
+ * toks[0..n) starts with, so a conversation that went on, or went elsewhere
+ * after the system message, still gets what it shares; the stored tokens are
+ * checked against the header's hash. Returns the positions restored (c->pos
+ * is set to it), 0 on a miss. kvc_save_live: 0 written, -1 not. */
+int kvc_load_live(hakm_ctx *c, const char *model_path, const int *toks, int n);
+int kvc_save_live(const hakm_ctx *c, const char *model_path, const int *toks, int n);
+
 /* Cache is bypassed when HAKM_KV_CACHE=0 is in the environment or
  * kvc_disable() was called (the --no-kv-cache flag). */
 void kvc_disable(void);

@@ -51,7 +51,8 @@ static void free_ctx(hakm_ctx *c) {
 
 /* the batch kernel against decode's att_heads, row by row, to the bit: every
    group and tail shape, head sizes with each leftover of vectors past 32, GQA
-   1, 2 and 4, rows that cross key blocks, one job and the whole pool */
+   1, 2 and 4, rows that cross key blocks, one job and the whole pool, groups
+   dealt every jobs-th or taken off a counter */
 static unsigned rng = 12345;
 static float frand(void) { rng = rng * 1103515245u + 12345u; return (float)((rng >> 8) & 0xFFFF) / 32768.0f - 1.0f; }
 
@@ -78,19 +79,25 @@ static int batch_matches_decode(int gs, int hd, int pos0, int n, int jobs) {
 	for (size_t i = 0; i < (size_t)n * c->q_dim; i++) c->bq[i] = 2.0f * frand();
 	int l = 1;
 	if (jobs > T) jobs = T;
-	att_job aj[16];
-	for (int t = 0; t < jobs; t++) aj[t] = (att_job){ c, l, t, n, 0, 0, pos0, NULL, NULL, NULL, jobs };
-	hakm_parallel(att_batch_run, aj, sizeof *aj, jobs);
 	for (int b = 0; b < n; b++)
 		att_heads(c, l, pos0 + b, c->bq + (size_t)b * c->q_dim, 0, c->n_heads, ref + (size_t)b * c->q_dim, sc);
-	int same = !memcmp(ref, c->batt, (size_t)n * c->q_dim * sizeof(float));
+	/* every jobs-th row group to a job, then the groups off a counter (the
+	   forward pass's way): either way the reference's bits */
+	att_job aj[16];
+	int same = 1, next = 0;
+	for (int pass = 0; pass < 2; pass++) {
+		memset(c->batt, 0xFF, (size_t)n * c->q_dim * sizeof(float));
+		for (int t = 0; t < jobs; t++) aj[t] = (att_job){ c, l, t, n, pos0, NULL, NULL, NULL, jobs, pass ? &next : NULL };
+		hakm_parallel(att_batch_run, aj, sizeof *aj, jobs);
+		same &= !memcmp(ref, c->batt, (size_t)n * c->q_dim * sizeof(float));
+	}
 	free(c->k_cache); free(c->v_cache); free(c->bscores); free(c->bq); free(c->batt);
 	free(ref); free(sc); free(kv); free(c);
 	return same;
 }
 
-/* a decoded token's attention (att_decode: grouped heads, split over the pool
-   from position 64) against att_heads one head at a time, to the bit */
+/* a decoded token's attention (att_decode: grouped heads, units of them off a
+   counter from position 64) against att_heads one head at a time, to the bit */
 static int decode_matches_heads(int gs, int hd, int pos) {
 	hakm_ctx *c = calloc(1, sizeof(*c));
 	c->n_kv_heads = 3; c->n_heads = 3 * gs; c->head_dim = hd;
@@ -164,7 +171,7 @@ int main(void) {
 				bad += !batch_matches_decode(gss[a], hds[h], pos0s[p], ns[k], 1 + runs % 4);
 				runs++;
 			}
-		ck(bad == 0, "batch attention gives decode's outputs to the bit");
+		ck(bad == 0, "batch attention gives decode's outputs to the bit, rows dealt or taken off a counter");
 		if (bad) printf("  %d of %d shapes differ\n", bad, runs);
 	}
 
@@ -243,6 +250,7 @@ int main(void) {
 	}
 
 	free(bscores); free(q); free(att); free_ctx(c);
-	printf(fails ? "\n%d FAILURES\n" : "\nattention bounds ok\n", fails);
+	if (fails) printf("\n%d FAILURES at %d threads\n", fails, hakm_nthreads());
+	else printf("\nattention bounds ok at %d threads\n", hakm_nthreads());
 	return fails ? 1 : 0;
 }

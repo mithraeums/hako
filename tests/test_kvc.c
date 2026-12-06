@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
+#include <utime.h>
 #include <unistd.h>
 #include "../src/plat.h"
 #include "tmpdir.h"
@@ -164,7 +166,7 @@ int main(void) {
 	CK(kvc_load(b, model, toks, N) == 0 && b->pos == 0, "corrupted header is a miss");
 	CK(kvc_save(a, model, toks, N) == 0 && kvc_load(b, model, toks, N) == N, "rewritten after the bad file");
 	/* truncate the body */
-	f = fopen(path, "r+b"); fclose(f); truncate(path, want - 100);
+	CK(truncate(path, want - 100) == 0, "the body cut 100 bytes short");
 	b->pos = 0;
 	CK(kvc_load(b, model, toks, N) == 0 && b->pos == 0, "truncated body is a miss, pos stays 0");
 	/* model changed on disk (new mtime + size) */
@@ -198,9 +200,22 @@ int main(void) {
 			if (i < 2) sleep(1);            /* distinct mtimes, oldest first */
 		}
 
+		/* a save cut off mid-write (a killed process, an iOS app suspended)
+		   leaves its .tmp: an old one goes, one being written now stays */
+		char t_old[520], t_new[520];
+		snprintf(t_old, sizeof(t_old), "%s.4242.tmp", p1);
+		snprintf(t_new, sizeof(t_new), "%s.4243.tmp", p2);
+		FILE *tf = fopen(t_old, "wb"); if (tf) { fputs("half", tf); fclose(tf); }
+		tf = fopen(t_new, "wb"); if (tf) { fputs("half", tf); fclose(tf); }
+		struct utimbuf ago = { time(NULL) - 3600, time(NULL) - 3600 };
+		CK(utime(t_old, &ago) == 0, "a .tmp an hour old");
+
 		setenv("HAKM_KV_DIR_MAX_MB", "0", 1);        /* 0 disables */
 		kvc_evict(NULL);
 		CK(file_size(p1) > 0, "a budget of 0 evicts nothing");
+		CK(file_size(t_old) < 0, "a .tmp left an hour ago is swept, budget or not");
+		CK(file_size(t_new) > 0, "a fresh .tmp (a save in progress) stays");
+		remove(t_new);
 
 		setenv("HAKM_KV_DIR_MAX_MB", "2", 1);        /* 3MB present, keep 2 */
 		kvc_evict(NULL);
