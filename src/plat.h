@@ -82,7 +82,9 @@ static inline int plat_nice(int n) {
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
+#ifndef __wasi__   /* WASI has no rusage or priorities; its header stops the build without an emulation */
 #include <sys/resource.h>
+#endif
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -139,6 +141,10 @@ static inline size_t plat_pagesize(void) { return (size_t)sysconf(_SC_PAGESIZE);
 /* the process's cpu seconds so far (every thread, user and system) and the
    page faults that had to read storage: a turn's share of each says whether
    its cores were busy and whether the weights had to come back from disk */
+#ifdef __wasi__   /* Spelaeum's page builds the trainer for WASI, which has neither */
+static inline int plat_usage(double *cpu, long *pageins) { (void)cpu; (void)pageins; return -1; }
+static inline int plat_nice(int n) { (void)n; return -1; }
+#else
 static inline int plat_usage(double *cpu, long *pageins) {
 	struct rusage ru;
 	if (getrusage(RUSAGE_SELF, &ru) != 0) return -1;
@@ -147,6 +153,7 @@ static inline int plat_usage(double *cpu, long *pageins) {
 	return 0;
 }
 static inline int plat_nice(int n) { return setpriority(PRIO_PROCESS, 0, n); }
+#endif
 #endif
 
 #endif

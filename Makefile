@@ -252,5 +252,19 @@ ios-check:
 		$(IOS_CC) $(IOS_CFLAGS) $$c -Werror -c $$f -o /dev/null || exit 1; done; done; \
 	echo "ios-check: the library compiles for iPhone (arm64, with and without sdot)"
 
-.PHONY: all clean lib ios ios-check test train arm-check werror-check $(TESTS)
+# wasi-check: Spelaeum's page trains in a browser tab on the trainer's files
+# built for wasm32-wasip1 with wasi-sdk (its Makefile's WASMFLAGS, mirrored
+# here), so they must compile there too, warnings as errors. Skipped without
+# wasi-sdk where hako-studio's make toolchain puts it.
+WASI_VER ?= 33.0
+WASI_DIR ?= $(HOME)/.hako/toolchains/wasi-sdk-$(WASI_VER)-$(shell uname -m)-macos
+WASI_CFLAGS = --target=wasm32-wasip1 --sysroot=$(WASI_DIR)/share/wasi-sysroot -O3 -msimd128 -std=c11 \
+	-D_DEFAULT_SOURCE -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_GETPID -Isrc -Iinclude -Wall -Wextra
+WASI_SRC = src/train.c src/iloss.c src/nn.c src/quant.c src/loader.c src/bpe.c
+wasi-check:
+	@if [ ! -x "$(WASI_DIR)/bin/clang" ]; then echo "wasi-check: no wasi-sdk at $(WASI_DIR), skipped"; exit 0; fi; \
+	for f in $(WASI_SRC); do $(WASI_DIR)/bin/clang $(WASI_CFLAGS) -Werror -c $$f -o /dev/null || exit 1; done; \
+	echo "wasi-check: the trainer's files compile for wasm32-wasip1 (Spelaeum's page)"
+
+.PHONY: all clean lib ios ios-check wasi-check test train arm-check werror-check $(TESTS)
 lib: $(LIBA)

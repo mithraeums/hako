@@ -2,6 +2,14 @@
 
 All notable changes to the hako engine (`hakm`).
 
+## [v0.0.13] - 2026-12-06
+
+### fixed
+- the trainer's files build for WebAssembly again, as Spelaeum's page builds them (wasm32-wasip1, wasi-sdk). since v0.0.10 `src/plat.h` included `<sys/resource.h>` for `hakm-train --nice`, and v0.0.12 added the cpu seconds from `getrusage`: WASI's header stops the build without an emulation, and WASI has no `setpriority` at all, so three of the six files failed in v0.0.10 and v0.0.11. under WASI `plat_usage` and `plat_nice` now return -1 (`plat_usage` already did on Windows). every other system builds the same code as before
+
+### added
+- `make wasi-check` builds those six files for wasm32-wasip1 with Spelaeum's flags, warnings as errors, and the engine's gates run it (skipped without wasi-sdk). it fails on v0.0.12
+
 ## [v0.0.12] - 2026-12-06
 
 ### added
