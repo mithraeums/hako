@@ -24,7 +24,10 @@ permissions:
 #   linux: hakm-linux-x86_64 (v2, any CPU) + hakm-linux-x86_64-v3 (Haswell+, 2013);
 #          install.sh picks v3 when /proc/cpuinfo has the v3 flags
 #   macOS: one universal binary with an x86_64h slice, which macOS itself picks on
-#          a Haswell+ Intel Mac (arm64 already gets dotprod: Apple's default is M1)
+#          a Haswell+ Intel Mac (arm64 gets dotprod: -mcpu=apple_m1). Built by zig on
+#          Linux (tools/macos-zig.sh, build-macos below): GitHub's Mac runners could not be
+#          had for v0.0.13. The oldest macOS is chosen (11 on Apple silicon, 10.15
+#          on Intel), where Apple's toolchain stamped the runner's own (26 for v0.0.12)
 #   windows: hakm-windows-x86_64 (v2) + hakm-windows-x86_64-v3; install.ps1 tries
 #          v3 first (a v3 hakm exits 1 on a CPU without AVX2/FMA) and falls back
 # -march=native is NEVER used in CI (would SIGILL on older user CPUs). Users
@@ -58,13 +61,6 @@ jobs:
             staging: hakm-linux-arm64
             sha: hakm-linux-arm64.sha256
 
-          - name: macos-universal
-            os: macos-latest
-            arch: "-arch arm64 -arch x86_64 -arch x86_64h"
-            artifact: hakm-macos-universal.tar.gz
-            staging: hakm-macos-universal
-            sha: hakm-macos-universal.sha256
-
     steps:
       - uses: actions/checkout@v4
 
@@ -73,8 +69,6 @@ jobs:
         run: make test
 
       - name: Build hakm
-        env:
-          COPYFILE_DISABLE: 1   # no AppleDouble ._hakm in the macOS tarball
         run: |
           make ARCH="${{ matrix.arch }}"
           ./hakm --version 2>/dev/null || ./hakm 2>/dev/null | head -1 || true
@@ -187,11 +181,54 @@ jobs:
             hakm-freebsd-x86_64.sha256
           if-no-files-found: error
 
+  # macOS on Linux: zig cross-builds the three slices for the oldest macOS chosen
+  # (11 on Apple silicon, 10.15 on Intel) and tools/macfat.py joins them as lipo
+  # would. The zig release is pinned by its sha256 from ziglang.org/download.
+  build-macos:
+    name: build (macos-universal)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up zig 0.17.0
+        run: |
+          curl -fsSL https://ziglang.org/download/0.17.0/zig-x86_64-linux-0.17.0.tar.xz -o zig.tar.xz
+          echo "1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026  zig.tar.xz" | sha256sum -c -
+          tar -xJf zig.tar.xz && rm zig.tar.xz
+          echo "$PWD/zig-x86_64-linux-0.17.0" >> "$GITHUB_PATH"
+      - name: Build hakm (universal)
+        run: |
+          sh tools/macos-zig.sh hakm
+          file hakm
+          python3 -c "import struct; d=open('hakm','rb').read(8); assert struct.unpack('>II', d) == (0xcafebabe, 3), d"
+          mkdir -p hakm-macos-universal
+          cp hakm README.md LICENSE hakm-macos-universal/
+          tar czf hakm-macos-universal.tar.gz hakm-macos-universal
+          (cd hakm-macos-universal && sha256sum hakm > ../hakm-macos-universal.sha256)
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: |
+            hakm-macos-universal.tar.gz
+            hakm-macos-universal.sha256
+          if-no-files-found: error
+
+  # the unit gates on a real Mac when GitHub has one; the release does not wait for it
+  test-macos:
+    name: test (macos, when a runner is free)
+    runs-on: macos-latest
+    continue-on-error: true
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test
+        run: make test
+
   release:
     name: publish release
-    needs: [build, build-freebsd, build-windows]
+    needs: [build, build-macos, build-freebsd, build-windows]
     runs-on: ubuntu-latest
-    if: always() && needs.build.result == 'success'
+    if: always() && needs.build.result == 'success' && needs.build-macos.result == 'success'
     steps:
       - uses: actions/checkout@v4
       - name: Download all artifacts

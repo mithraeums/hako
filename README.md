@@ -254,6 +254,9 @@ blending them, and every number above is warm, same file, same machine.
 
 ### Latest: engine v0.0.13 (and v0.0.12, v0.0.11, v0.0.10)
 
+- **The Mac build is made by zig**: the universal hakm is cross-built on Linux,
+  for macOS 11 on Apple silicon and 10.15 on Intel, chosen on purpose, so the
+  release no longer waits on a Mac runner.
 - **The wire says its version**: `hakm --version` names the serve wire
   (`hakm v0.0.13 wire 1`), so hako can say an engine and an agent no longer
   match, where before it saw only "no local engine answered". The engine and
