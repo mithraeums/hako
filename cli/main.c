@@ -187,7 +187,7 @@ int main(int argc, char **argv) {
 	}
 #endif
 	if (argc >= 2 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-v"))) {
-		printf("hakm v%s (build %s %s)\n", HAKM_VERSION, __DATE__, __TIME__);
+		printf("hakm v%s wire %d (build %s %s)\n", HAKM_VERSION, HAKM_WIRE, __DATE__, __TIME__);
 		return 0;
 	}
 	/* --help used to be taken as a model path: "open: No such file or directory". */

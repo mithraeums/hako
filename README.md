@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.12-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.12"/></a>
+  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.13-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.13"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/deps-libc%20%2B%20libm%20%2B%20pthread-ece7da?style=flat-square&labelColor=14130f" alt="deps"/>
   <img src="https://img.shields.io/badge/runtime-no%20llama.cpp%20%C2%B7%20no%20ollama-ece7da?style=flat-square&labelColor=14130f" alt="no llama.cpp / no ollama"/>
@@ -190,6 +190,8 @@ Flags: `-n` new-tokens · `-t` temp (0 = greedy) · `-p` top_p · `-k` top_k ·
    and serves the same wire, the same replies, in its own process. An app the
    system may close between turns calls `hakm_session_save` first, and the
    next launch picks the conversation up from disk instead of reading it again.
+   `hakm --version` names the wire (`wire 1`, `HAKM_WIRE` in `src/hakm_api.h`),
+   bumped only for a change an older hako would misread.
 
 <p align="center"><sub><b>—— IV ——</b></sub></p>
 
@@ -250,8 +252,12 @@ blending them, and every number above is warm, same file, same machine.
 
 ## Change Log
 
-### Latest: engine v0.0.12 (and v0.0.11, v0.0.10)
+### Latest: engine v0.0.13 (and v0.0.12, v0.0.11, v0.0.10)
 
+- **The wire says its version**: `hakm --version` names the serve wire
+  (`hakm v0.0.13 wire 1`), so hako can say an engine and an agent no longer
+  match, where before it saw only "no local engine answered". The engine and
+  the agent ship apart, each on its own releases.
 - **The serve loop as a library**: `hakm_serve` speaks `--serve`'s wire on any
   two streams, so an app that cannot start hakm (iOS) links the engine and
   serves the same replies, with the same cache reuse, stop and loop guard.

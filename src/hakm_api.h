@@ -81,6 +81,15 @@ int hakm_session_save(hakm_session *s);
  * Returns 0, -1 for no session. */
 int hakm_session_warm(hakm_session *s);
 
+/* The version of the wire below, said by `hakm --version` ("hakm vX wire N").
+ * Bump it only for a change an older hako would misread: a new frame it does
+ * not know, a field that means something else. A field an older hakm ignores
+ * (temp_millis and stream came that way) keeps the number. hako reads it to
+ * name a mismatch, where before it saw only "no local engine answered"
+ * (HKM_WIRE in hako.c, and no version at all counts as 1). A bump ships
+ * with a hako release that knows it. */
+#define HAKM_WIRE 1
+
 /* Serve the hako agent's wire, requests from `in` and replies to `out`,
  * until `in` ends or a frame desyncs. Request:
  *   "N [n_new [temp_millis [stream]]]\n"   then N x ( role\n len\n <len bytes> )

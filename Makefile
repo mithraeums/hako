@@ -75,7 +75,7 @@ train: hakm-train
 hakm-train: cli/train.c $(TRAIN_SRC) $(wildcard src/*.h include/*.h)
 	$(CC) -O3 -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -ffp-contract=fast -pthread $(PLAT_CFLAGS) $(ARCH) -o $@ cli/train.c $(TRAIN_SRC) $(TRAIN_GPU) $(LDLIBS)
 
-hakm: cli/main.c $(SRC)
+hakm: cli/main.c $(SRC) src/hakm_api.h
 	@echo "hakm: ARCH=$(if $(ARCH),$(ARCH),none (portable baseline))"
 	$(CC) $(CFLAGS) -o $@ cli/main.c $(SRC) $(LDLIBS)
 
@@ -177,12 +177,25 @@ SAN := $(shell printf 'int main(void){return 0;}\n' | $(CC) -fsanitize=address,u
 # The ASan gates, one command. Built as files, RUN every time: with the run
 # inside the build rule, a second `make test` said "nothing to be done" and
 # tested nothing.
-test: $(B)/test_attn $(B)/test_arch $(B)/test_train $(B)/test_iloss $(B)/test_quantize $(B)/test_kvc $(B)/test_q8 $(B)/test_load $(B)/test_sample $(B)/test_serve $(B)/test_threads werror-check
+test: $(B)/test_attn $(B)/test_arch $(B)/test_train $(B)/test_iloss $(B)/test_quantize $(B)/test_kvc $(B)/test_q8 $(B)/test_load $(B)/test_sample $(B)/test_serve $(B)/test_threads werror-check wire-check
 	@[ -n "$(SAN)" ] || echo "test: this compiler has no ASan/UBSan — running the tests without them"
 	@$(B)/test_attn && HAKM_THREADS=6 $(B)/test_attn && $(B)/test_arch && $(B)/test_train && $(B)/test_iloss && $(B)/test_quantize && $(B)/test_kvc && $(B)/test_q8 && $(B)/test_load && $(B)/test_sample && $(B)/test_serve
 	@d=$$(HAKM_THREADS=1 $(B)/test_threads) && for t in 2 3 4 6; do [ "$$(HAKM_THREADS=$$t $(B)/test_threads)" = "$$d" ] || \
 		{ echo "test_threads: $$t threads give other bits than 1"; exit 1; }; done && \
 	echo "test_threads: a matmul gives the same bits at 1, 2, 3, 4 and 6 threads"
+
+# hako reads the serve wire's version from `hakm --version`: the number there
+# must be the one hakm_api.h defines (HAKM_WIRE), so a bump reaches the agent.
+# Its own binary in build/, never ./hakm: the release workflow runs make test,
+# then make ARCH=<release flag>, and a ./hakm left by the test would have been
+# taken as up to date and shipped built for the runner's CPU
+$(B)/hakm-wire: cli/main.c $(SRC) $(wildcard src/*.h include/*.h) | $(B)
+	$(CC) $(CFLAGS) -o $@ cli/main.c $(SRC) $(LDLIBS)
+wire-check: $(B)/hakm-wire
+	@w=$$(sed -n 's/^#define HAKM_WIRE \([0-9][0-9]*\).*/\1/p' src/hakm_api.h); \
+	[ -n "$$w" ] || { echo "wire-check: no HAKM_WIRE in src/hakm_api.h"; exit 1; }; \
+	$(B)/hakm-wire --version | grep -q "^hakm v[0-9.]* wire $$w " || { echo "wire-check: hakm --version does not say wire $$w: $$($(B)/hakm-wire --version)"; exit 1; }; \
+	echo "wire-check: hakm --version says wire $$w"
 
 # hakm's own sources with the release flags and warnings as errors. the tests
 # build without -ffast-math, so they never saw clang call quantize.c's
@@ -266,5 +279,5 @@ wasi-check:
 	for f in $(WASI_SRC); do $(WASI_DIR)/bin/clang $(WASI_CFLAGS) -Werror -c $$f -o /dev/null || exit 1; done; \
 	echo "wasi-check: the trainer's files compile for wasm32-wasip1 (Spelaeum's page)"
 
-.PHONY: all clean lib ios ios-check wasi-check test train arm-check werror-check $(TESTS)
+.PHONY: wire-check all clean lib ios ios-check wasi-check test train arm-check werror-check $(TESTS)
 lib: $(LIBA)

@@ -2,12 +2,13 @@
 
 All notable changes to the hako engine (`hakm`).
 
-## [v0.0.13] - 2026-12-06
+## [v0.0.13] - 2026-12-09
 
 ### fixed
 - the trainer's files build for WebAssembly again, as Spelaeum's page builds them (wasm32-wasip1, wasi-sdk). since v0.0.10 `src/plat.h` included `<sys/resource.h>` for `hakm-train --nice`, and v0.0.12 added the cpu seconds from `getrusage`: WASI's header stops the build without an emulation, and WASI has no `setpriority` at all, so three of the six files failed in v0.0.10 and v0.0.11. under WASI `plat_usage` and `plat_nice` now return -1 (`plat_usage` already did on Windows). every other system builds the same code as before
 
 ### added
+- `hakm --version` names the serve wire: `hakm v0.0.13 wire 1 (build ...)`. hako reads it to say plainly that an engine and an agent no longer match, where an engine whose wire changed showed only as "no local engine answered"; the engine and the agent ship apart now, each taking the other's releases. `HAKM_WIRE` in `src/hakm_api.h` is the number, bumped only for a change an older hako would misread (a field an older hakm ignores keeps it, as the temperature and the stream flag did). no frame changed: a hako that never asks works as before, and a new frame first on `--serve` would have broken it (it takes the first frame as the reply). `make wire-check`, in `make test`, holds the line to the header and fails on v0.0.12
 - `make wasi-check` builds those six files for wasm32-wasip1 with Spelaeum's flags, warnings as errors, and the engine's gates run it (skipped without wasi-sdk). it fails on v0.0.12
 
 ## [v0.0.12] - 2026-12-06
