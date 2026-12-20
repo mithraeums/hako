@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.13-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.13"/></a>
+  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.14-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.14"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/deps-libc%20%2B%20libm%20%2B%20pthread-ece7da?style=flat-square&labelColor=14130f" alt="deps"/>
   <img src="https://img.shields.io/badge/runtime-no%20llama.cpp%20%C2%B7%20no%20ollama-ece7da?style=flat-square&labelColor=14130f" alt="no llama.cpp / no ollama"/>
@@ -252,8 +252,11 @@ blending them, and every number above is warm, same file, same machine.
 
 ## Change Log
 
-### Latest: engine v0.0.13 (and v0.0.12, v0.0.11, v0.0.10)
+### Latest: engine v0.0.14 (and v0.0.13, v0.0.12, v0.0.11, v0.0.10)
 
+- **Checked for a clean Windows**: the release fails any `hakm.exe` that imports
+  a DLL a stock Windows lacks, and smoke-tests it on a stock PATH, where a
+  runner's own copies can't hide a missing one.
 - **The Mac build is made by zig**: the universal hakm is cross-built on Linux,
   for macOS 11 on Apple silicon and 10.15 on Intel, chosen on purpose, so the
   release no longer waits on a Mac runner.

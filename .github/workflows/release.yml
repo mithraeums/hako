@@ -107,6 +107,7 @@ jobs:
           update: true
           install: >-
             mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
             make
             zip
 
@@ -132,11 +133,18 @@ jobs:
             echo "the v3 exe is the v2 exe"; exit 1
           fi
 
-      # outside MSYS, with none of its DLLs on PATH: the static exe runs on a
-      # stock Windows, and both builds answer
+      # what each exe imports: the runner's PATH has Git for Windows' copies of
+      # MinGW's DLLs, so a run here cannot show a lost -static (hako.exe and
+      # hake.exe imported libwinpthread-1.dll that way until 12-10)
+      - name: Imports
+        shell: msys2 {0}
+        run: sh tools/win-dlls.sh hakm-windows-x86_64/hakm.exe hakm-windows-x86_64-v3/hakm.exe
+
+      # outside MSYS, on the PATH a stock Windows has: both builds answer
       - name: Smoke (powershell)
         shell: pwsh
         run: |
+          $env:PATH = "$env:SystemRoot\system32;$env:SystemRoot;$env:SystemRoot\System32\Wbem"
           .\hakm-windows-x86_64\hakm.exe --version
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .\hakm-windows-x86_64-v3\hakm.exe --version

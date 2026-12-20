@@ -2,6 +2,14 @@
 
 All notable changes to the hako engine (`hakm`).
 
+## [v0.0.14] - 2026-12-20
+
+### added
+- the release checks what each hakm.exe imports (`tools/win-dlls.sh`, taken from hako-code): only DLLs a stock Windows has. hako.exe and hake.exe imported MinGW's libwinpthread-1.dll until 12-10 and never started on a clean Windows, while their CI passed, since the runner's PATH has Git for Windows' copy. hakm.exe was always static (the Makefile links it so); this keeps it so. `sh tools/win-dlls.sh check` cross-builds it with MinGW from a copy of the tree for the gates, and fails a build without `-static`
+
+### changed
+- the Windows smoke runs hakm.exe on the PATH a stock Windows has, not the runner's
+
 ## [v0.0.13] - 2026-12-10
 
 ### fixed
