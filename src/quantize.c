@@ -205,12 +205,18 @@ size_t quantize_tensor(int type, const float *src, void *dst, int nelem) {
    (first and last eighth, and every third between) get q6_k, the rest q4_k.
    A row that does not fill whole blocks falls back to q8_0, then f16. The
    moe router (ffn_gate_inp) stays f32 at every type: it is tiny, and a
-   rounded score flips which experts a token runs, not just a little error. */
+   rounded score flips which experts a token runs, not just a little error.
+   A GDN layer's conv (ssm_conv) is read as f32 by the engine, and its beta
+   and alpha rows (one per value head: the step and the decay) are tiny and
+   steer the whole state, so they keep q8_0 under the k-quants. */
 static int more_bits(int l, int n) { return l < n / 8 || l >= 7 * n / 8 || (l - n / 8) % 3 == 2; }
 
 static int pick_type(const mlf2_header *h, const mlf2_tensor *t, int want) {
-	if (t->n_dims < 2 || strstr(t->name, "ffn_gate_inp.")) return MLF2_TYPE_F32;
+	if (t->n_dims < 2 || strstr(t->name, "ffn_gate_inp.") || strstr(t->name, ".ssm_conv.")) return MLF2_TYPE_F32;
 	int type = want, l = -1;
+	if ((want == MLF2_TYPE_Q4_K || want == MLF2_TYPE_Q6_K) &&
+	    (strstr(t->name, ".ssm_beta.") || strstr(t->name, ".ssm_alpha.")))
+		type = MLF2_TYPE_Q8_0;
 	if (want == MLF2_TYPE_Q4_K) {
 		int tied = (h->flags & MLF2_FLAG_TIED_EMBED) != 0;
 		if (!strcmp(t->name, "output.weight") || (tied && !strcmp(t->name, "token_embd.weight")))

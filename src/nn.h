@@ -50,11 +50,12 @@ void matmul_batch(float *out, const float *x,
                   const hakm_model *m, const mlf2_tensor *w,
                   const float *bias, int n_out, int n_in, int B);
 
-/* Up to three matmuls of the same x in one pass over the pool (q, k and v; gate
- * and up), the activations quantized once: out[k] = x · ws[k] (+ biases[k],
+/* Up to HAKM_MM_MULTI matmuls of the same x in one pass over the pool (q, k, v
+ * and the attention gate; gate and up), the activations quantized once: out[k] = x · ws[k] (+ biases[k],
  * which may be NULL, as may any entry). silu: n is 2 with equal n_outs, and
  * outs[0] becomes silu(outs[0]) * outs[1] (SwiGLU). Each result is what
  * matmul_batch gives it alone, to the bit. */
+#define HAKM_MM_MULTI 4
 void matmul_multi(int n, float *const *outs, const mlf2_tensor *const *ws, const float *const *biases,
                   const int *n_outs, const float *x, const hakm_model *m, int n_in, int B, int silu);
 

@@ -20,7 +20,8 @@
  *   -s N        rng seed (default time)
  *   --sys TEXT  system prompt (chat modes)
  *   --raw       raw completion instead of ChatML
- *   --info      print model info and exit
+ *   --info      print model info and exit (stderr; stdout gets one line,
+ *               arch=NAME tools=DIALECT, for the agent)
  *   --chat-stdin   one-shot: read a framed conversation from stdin, render
  *                  ChatML, print ONLY the reply to stdout (stats to stderr).
  *                  Wire for the hako agent's subprocess transport. Frame:
@@ -123,10 +124,11 @@ static void on_stop(int sig) { (void)sig; hakm_session_stop(g_sess); }
  * Returns tokens actually generated (callers report HONEST tok/s — counting
  * the requested cap inflated the rate ~4x whenever eos came early). */
 static int generate(hakm_ctx *c, hakm_tok *tk, sampler *sp,
-                    const float *logits, int n_new) {
+                    const float *logits, int n_new, int lead) {
 	char buf[16];
 	int g = 0;
 	sampler_reset_hist(sp);
+	if (lead) fputs("<think>\n", stdout);   /* the prompt opened it (--think on qwen3.5) */
 	for (; g < n_new && c->pos < c->max_seq; g++) {
 		int id = sample_token(sp, c->logits, c->vocab);
 		(void)logits;
@@ -149,7 +151,7 @@ static void run_oneshot(hakm_session *s, sampler *sp,
 	double t0 = hakm_wall();
 	const float *lg = hakm_feed(s, buf, n);
 	double t1 = hakm_wall();
-	int gen = generate(c, tk, sp, lg, n_new);
+	int gen = generate(c, tk, sp, lg, n_new, hakm_think_led(s, buf, n));
 	double t2 = hakm_wall();
 	double pt = t1 - t0, dt = t2 - t1;
 	fprintf(stderr,
@@ -159,7 +161,7 @@ static void run_oneshot(hakm_session *s, sampler *sp,
 }
 
 #ifndef HAKM_VERSION
-#define HAKM_VERSION "0.0.14"
+#define HAKM_VERSION "0.0.15"
 #endif
 
 /* the x86-64-v3 builds check first, and say so on an older CPU rather than
@@ -290,11 +292,18 @@ int main(int argc, char **argv) {
 	        params >= 1e9 ? "B" : "M", c->n_layers, c->d_model, c->n_heads, c->n_kv_heads,
 	        c->ffn_dim, c->vocab, max_seq, (double)c->rope_theta);
 	if (c->n_experts) fprintf(stderr, "hakm: experts %d per layer · %d per token\n", c->n_experts, c->n_used);
-	if (info) { hakm_session_close(s); return 0; }
+	if (c->n_gdn) fprintf(stderr, "hakm: %d Gated DeltaNet layers (heads %d/%d of %d/%d) · %d attention layers · rope %d of %d\n",
+	                      c->n_gdn, c->g_kh, c->g_vh, c->g_kd, c->g_vd, c->n_kv_layers, c->rope_dim, c->head_dim);
+	if (info) {
+		/* the one stdout line: what the agent reads to fit its prompt to the model */
+		printf("arch=%s tools=%s\n", hakm_session_arch(s), hakm_session_tools(s));
+		hakm_session_close(s);
+		return 0;
+	}
 
 	if (dbg) fprintf(stderr, "[dbg: session open %.3fs (mmap + %.0fMB KV alloc + tokenizer)]\n",
 	                 t_ctx - t_start,
-	                 2.0 * c->n_layers * max_seq * c->kv_dim * sizeof(hakm_kv_t) / 1048576.0);
+	                 2.0 * c->n_kv_layers * max_seq * c->kv_dim * sizeof(hakm_kv_t) / 1048576.0);
 	sampler sp; sampler_init(&sp, temp, top_p, top_k, seed);
 	sampler_set_rep(&sp, rep, rep_win);
 	int chat_ok  = (s->im_start >= 0 && s->im_end >= 0);
@@ -427,7 +436,7 @@ int main(int argc, char **argv) {
 
 		if (c->pos + n >= max_seq) { fprintf(stderr, "[context full — restarting]\n"); hakm_reset(c); first = 1; }
 		const float *lg = hakm_feed(s, buf, n);
-		generate(c, tk, &sp, lg, n_new);
+		generate(c, tk, &sp, lg, n_new, hakm_think_led(s, buf, n));
 	}
 
 done:

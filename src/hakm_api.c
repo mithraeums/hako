@@ -73,6 +73,7 @@ hakm_session *hakm_session_open(const char *mlf2_path, int max_seq)
 	if (tok_id(s->tok, "<think>") >= 0 && tok_id(s->tok, "</think>") >= 0) {
 		s->think_open  = tok_id(s->tok, "<think>");
 		s->think_close = tok_id(s->tok, "</think>");
+		s->think_lead  = s->ctx->model.h.arch == MLF2_ARCH_QWEN35;
 	}
 	return s;
 }
@@ -80,6 +81,11 @@ hakm_session *hakm_session_open(const char *mlf2_path, int max_seq)
 const char *hakm_session_arch(const hakm_session *s)
 {
 	return s ? mlf2_arch_name(s->ctx->model.h.arch) : "";
+}
+
+const char *hakm_session_tools(const hakm_session *s)
+{
+	return s ? mlf2_tools_name(s->ctx->model.h.tools) : "";
 }
 
 int hakm_session_ctxlen(const hakm_session *s)
@@ -124,11 +130,18 @@ int hakm_chatml_turn(const hakm_session *s, const char *role, const char *text,
 	if (open && !think && s->think_open >= 0 &&
 	    (hakm_push_id(s->think_open, buf, n, max) || hakm_push_text(tk, "\n\n", buf, n, max) ||
 	     hakm_push_id(s->think_close, buf, n, max) || hakm_push_text(tk, "\n\n", buf, n, max))) return -1;
+	if (open && think && s->think_lead &&
+	    (hakm_push_id(s->think_open, buf, n, max) || hakm_push_text(tk, "\n", buf, n, max))) return -1;
 	if (!open) {
 		if (hakm_push_id(s->im_end, buf, n, max)) return -1;
 		if (hakm_push_text(tk, "\n", buf, n, max)) return -1;
 	}
 	return 0;
+}
+
+int hakm_think_led(const hakm_session *s, const int *buf, int n)
+{
+	return s->think_lead && n >= 2 && buf[n - 2] == s->think_open;
 }
 
 /* Message i of a request into s->buf at *n. Past the context, *ovf sticks and
@@ -164,14 +177,26 @@ const float *hakm_feed(hakm_session *s, const int *toks, int n)
 
 typedef int (*emit_fn)(const char *chunk, int len, void *ud);
 
+/* keep the GDN state at pos in the slot that holds the earliest one, slot 0
+   being the system message's; nothing when a slot holds pos already */
+static void ckpt_keep(hakm_ctx *c)
+{
+	int k = 1;
+	if (c->pos <= 0) return;
+	for (int i = 0; i < HAKM_CKPTS; i++) if (c->ckpt[i].pos == c->pos) return;
+	for (int i = 2; i < HAKM_CKPTS; i++) if (c->ckpt[i].pos < c->ckpt[k].pos) k = i;
+	hakm_ckpt_save(c, k);
+}
+
 /* One turn. s->buf[0..n) is the whole conversation with the assistant header
-   open; sys_end is where its system message ends (0 = none). The cache is
+   open; sys_end is where its system message ends (0 = none), head where the
+   messages end and that header starts. The cache is
    kept up to the first token that differs and rolled back there (at most to
    n-1: the last token is always fed, generation needs its logits fresh), and
    only the rest is prefilled. Then the reply: until eos, n_new, a stop, a
    loop or a closed tool call, each piece to emit as it is sampled. The reply
    collects in s->out; s->last says what happened. Returns tokens kept. */
-static int turn(hakm_session *s, int n, int sys_end, sampler *sp, int n_new,
+static int turn(hakm_session *s, int n, int sys_end, int head, sampler *sp, int n_new,
                 emit_fn emit, void *ud)
 {
 	hakm_ctx *c = s->ctx;
@@ -179,7 +204,7 @@ static int turn(hakm_session *s, int n, int sys_end, sampler *sp, int n_new,
 	hakm_turn *st = &s->last;
 	pthread_mutex_lock(&s->lock);
 	memset(st, 0, sizeof *st);
-	st->n = n; st->sys_end = sys_end;
+	st->n = n; st->sys_end = sys_end; st->head = head;
 	st->usage = plat_usage(&st->cpu0, &st->pg0) == 0;
 	st->t0 = hakm_wall();
 	if (s->dbg) fprintf(stderr, "[dbg: request arrived %.3fs after start]\n", st->t0 - s->t_open);
@@ -194,7 +219,7 @@ static int turn(hakm_session *s, int n, int sys_end, sampler *sp, int n_new,
 			memcpy(s->kv_toks, s->buf, (size_t)got * sizeof(int));
 			s->kv_n = got; s->kvc_saved = 1; st->live = got;
 			fprintf(stderr, "[kvc: conversation restored, %d of %d tokens (%.2fs)]\n", got, n, hakm_wall() - st->t0);
-		} else c->pos = 0;
+		} else hakm_rewind(c, 0);
 	}
 
 	/* The on-disk prefix is the SYSTEM message: identical on every turn of
@@ -212,11 +237,32 @@ static int turn(hakm_session *s, int n, int sys_end, sampler *sp, int n_new,
 	}
 	int p = 0;
 	while (p < s->kv_n && p < n - 1 && s->kv_toks[p] == s->buf[p]) p++;
-	c->pos = p;
+	/* a cache forgets the rest; a GDN state cannot step back, so it goes back
+	   to the latest checkpoint at or before p and those tokens are fed again */
+	p = hakm_rewind(c, p);
 	st->cached = p;
 	st->prefix_fresh = (sys_end > 0 && p < sys_end && sys_end < n);
 	for (int i = p; i < n; i++) s->kv_toks[i] = s->buf[i];
-	hakm_feed(s, s->buf + p, n - p);
+	if (!c->n_gdn) hakm_feed(s, s->buf + p, n - p);
+	else {
+		/* where the next request most likely parts from this one: the end of
+		   the system message (another chat) and the end of the messages, where
+		   the open assistant header starts (the reply comes back as a message
+		   there, and an empty think block the header holds does not; the same
+		   request again lands there too). A GDN state is kept at both; a stop
+		   between leaves the rest unfed */
+		int q = (head > 0 && head < n) ? head : n - 1;
+		int se = (p < sys_end && sys_end < q) ? sys_end : -1;
+		if (se > 0) {
+			hakm_feed(s, s->buf + p, se - p);
+			if (c->pos == se) hakm_ckpt_save(c, 0);
+		}
+		if (se < 0 || c->pos == se) {
+			if (c->pos < q) hakm_feed(s, s->buf + c->pos, q - c->pos);
+			if (c->pos == q) ckpt_keep(c);
+			if (c->pos >= q && c->pos < n) hakm_feed(s, s->buf + c->pos, n - c->pos);
+		}
+	}
 	/* c->pos, not n: a stop (or a failed chunk) leaves the tail part fed,
 	   and the next request's prefix match resumes from there */
 	s->kv_n = c->pos;
@@ -231,7 +277,15 @@ static int turn(hakm_session *s, int n, int sys_end, sampler *sp, int n_new,
 	int gen = 0, halt = 0;
 	char piece[16];
 	sampler_reset_hist(sp);
-	while (st->fed && gen < n_new && c->pos < c->max_seq) {
+	/* the prompt opened <think> (think=1 on qwen3.5): the reply says so first,
+	   so a host reads it as it reads a qwen3 reply that opened its own */
+	if (st->fed && hakm_think_led(s, s->buf, n)) {
+		int w = tok_decode_id(tk, s->think_open, piece, (int)sizeof(piece) - 1);
+		piece[w++] = '\n';
+		memcpy(s->out, piece, (size_t)w); s->olen = (size_t)w;
+		if (emit && emit(piece, w, ud)) { halt = 1; st->stopped = 1; }
+	}
+	while (!halt && st->fed && gen < n_new && c->pos < c->max_seq) {
 		if (stop_asked(s)) { st->stopped = 1; break; }
 		int id = sample_token(sp, c->logits, c->vocab);
 		if (id == tok_eos(tk)) break;
@@ -253,7 +307,11 @@ static int turn(hakm_session *s, int n, int sys_end, sampler *sp, int n_new,
 		if (lp) {
 			for (int k = n + keep; k < s->kv_n; k++)
 				s->olen -= (size_t)tok_decode_id(tk, s->kv_toks[k], piece, sizeof(piece));
-			s->kv_n = n + keep; c->pos = s->kv_n; gen = keep; st->looped = lp;
+			/* back to the first copy: a GDN state goes back to the prompt's
+			   checkpoint and feeds the kept part again */
+			int at = hakm_rewind(c, n + keep);
+			if (at < n + keep) hakm_feed(s, s->kv_toks + at, n + keep - at);
+			s->kv_n = c->pos; gen = keep; st->looped = lp;
 			break;
 		}
 		/* Stop the moment a tool call closes. The agent's Qwen dialect is one
@@ -340,13 +398,14 @@ int hakm_chat(hakm_session *s, const hakm_msg *msgs, int n_msgs,
 	int n = 0, sys_end = 0, ovf = 0;
 	for (int i = 0; i < n_msgs; i++)
 		add_msg(s, i, msgs[i].role ? msgs[i].role : "user", msgs[i].content, &n, &sys_end, &ovf);
+	int head = n;
 	if (ovf || hakm_chatml_turn(s, "assistant", NULL, 1, p->think, s->buf, &n, s->max_seq)) {
 		reset_cache(s);
 		return -1;
 	}
 	sampler sp;
 	init_sampler(&sp, p);
-	int gen = turn(s, n, sys_end, &sp, p->n_new, emit, ud);
+	int gen = turn(s, n, sys_end, head, &sp, p->n_new, emit, ud);
 	save_prefix(s);
 	return gen;
 }
@@ -398,6 +457,7 @@ int hakm_serve(hakm_session *s, FILE *in, FILE *out, const hakm_params *p)
 			add_msg(s, i, role, content, &n, &sys_end, &ovf);
 			free(content);
 		}
+		int head = n;
 		if (ovf || hakm_chatml_turn(s, "assistant", NULL, 1, p->think, s->buf, &n, s->max_seq)) {
 			const char *msg = "conversation exceeds context window — trim history or raise --ctx";
 			fprintf(out, "E %lu\n", (unsigned long)strlen(msg)); fwrite(msg, 1, strlen(msg), out); fflush(out);
@@ -405,7 +465,7 @@ int hakm_serve(hakm_session *s, FILE *in, FILE *out, const hakm_params *p)
 			continue;
 		}
 
-		int gen = turn(s, n, sys_end, &sp, req_new, want_stream ? t_frame : NULL, out);
+		int gen = turn(s, n, sys_end, head, &sp, req_new, want_stream ? t_frame : NULL, out);
 		const hakm_turn *st = &s->last;
 		fprintf(out, "R %lu\n", (unsigned long)s->olen);   /* not %zu: MinGW gcc checks printf as Microsoft's */
 		fwrite(s->out, 1, s->olen, out);

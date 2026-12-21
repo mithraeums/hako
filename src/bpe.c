@@ -54,6 +54,7 @@ struct hakm_tok {
 	int  byte_enc[256];     /* byte -> mapped codepoint */
 	int  cp2byte[512];      /* mapped codepoint -> byte (-1 if none) */
 	int  eos;
+	int  tag[16], n_tag;    /* qwen3.5: its tags (<tool_call>, <think>, ...) found in text */
 };
 
 static void build_byte_maps(hakm_tok *t) {
@@ -83,6 +84,12 @@ static int utf8_get(const char *p, int *adv) {
 	*adv = 2; return ((c & 0x1F) << 6) | ((unsigned char)p[1] & 0x3F);
 }
 
+/* printable ASCII only: a token stored so is its own text (no byte mapping) */
+static int plain(const unsigned char *p, int len) {
+	for (int i = 0; i < len; i++) if (p[i] < '!' || p[i] > '~') return 0;
+	return 1;
+}
+
 hakm_tok *tok_new(const hakm_model *m) {
 	/* Every length comes from the file: bound each read by the end of the
 	   mapping, so a corrupt or truncated tokenizer fails instead of walking off. */
@@ -103,12 +110,20 @@ hakm_tok *tok_new(const hakm_model *m) {
 	for (int i = 0; i < t->n_tokens; i++) {
 		/* record: u8 type, u32 len, bytes */
 		if (end - p < 5) goto corrupt;
-		p += 1;                               /* type (unused for now) */
+		int type = *p++;
 		int len; memcpy(&len, p, 4); p += 4;
 		if (len < 0 || end - p < len) goto corrupt;
 		t->tok_ptr[i] = (const char *)p;
 		t->tok_len[i] = len;
 		hm_put(&t->vocab, (const char *)p, len, i);
+		/* Qwen3.5's tags as Hugging Face finds them in text: the user-defined
+		   added tokens (TT_USER: <tool_call>, <tool_response>, <think> and
+		   their ends), never a control token (<|im_start|>: text must not
+		   forge a turn). Its tool prompt names <tool_call> in the system
+		   message, and the model calls no tool when it comes as plain pieces.
+		   Other models keep their tokens until a bench says otherwise. */
+		if (type == 4 && m->h.arch == MLF2_ARCH_QWEN35 && t->n_tag < 16 && len > 1 && p[0] == '<' && plain(p, len))
+			t->tag[t->n_tag++] = i;
 		p += len;
 	}
 	hm_init(&t->merge, t->n_merges * 2);
@@ -176,10 +191,10 @@ static int bpe_piece(const hakm_tok *t, const char *work, int *off, int *len,
 	return oi;
 }
 
-int tok_encode(const hakm_tok *t, const char *text, int *out, int max) {
-	int oi = 0;
+/* Encode text[0..len) (no tags in it) into out from oi; the new oi, -1 past max. */
+static int encode_span(const hakm_tok *t, const char *text, size_t len, int *out, int oi, int max) {
 	const unsigned char *s = (const unsigned char *)text;
-	size_t len = strlen(text), i = 0;
+	size_t i = 0;
 
 	while (i < len) {
 		/* simplified pretokenizer: optional single leading space + run of
@@ -203,6 +218,26 @@ int tok_encode(const hakm_tok *t, const char *text, int *out, int max) {
 		if (oi < 0) return -1;
 	}
 	return oi;
+}
+
+int tok_encode(const hakm_tok *t, const char *text, int *out, int max) {
+	size_t len = strlen(text), a = 0, i = 0;
+	int oi = 0;
+	while (t->n_tag && i < len) {
+		int hit = -1;
+		if (text[i] == '<')
+			for (int k = 0; k < t->n_tag; k++) {
+				int id = t->tag[k], l = t->tok_len[id];
+				if ((size_t)l <= len - i && !memcmp(text + i, t->tok_ptr[id], (size_t)l) &&
+				    (hit < 0 || l > t->tok_len[hit])) hit = id;
+			}
+		if (hit < 0) { i++; continue; }
+		if ((oi = encode_span(t, text + a, i - a, out, oi, max)) < 0 || oi >= max) return -1;
+		out[oi++] = hit;
+		i += (size_t)t->tok_len[hit];
+		a = i;
+	}
+	return encode_span(t, text + a, len - a, out, oi, max);
 }
 
 int tok_decode_id(const hakm_tok *t, int id, char *out, int max) {

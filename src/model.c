@@ -29,8 +29,18 @@ static int shaped(const mlf2_tensor *t, uint64_t cols, uint64_t rows) {
 	return 0;
 }
 
+/* a weight the engine reads as the floats that lie in the file: f32, n of them */
+static int f32s(const mlf2_tensor *t, uint64_t n) {
+	uint64_t have = 1;
+	for (uint32_t d = 0; d < t->n_dims && d < 4; d++) have *= t->dims[d];
+	if (t->type == MLF2_TYPE_F32 && have == n) return 1;
+	fprintf(stderr, "hakm: tensor %.48s is not %llu f32\n", t->name, (unsigned long long)n);
+	return 0;
+}
+
 static int batch_scratch(hakm_ctx *c, int cap);
 static size_t att_dscratch(const hakm_ctx *c);
+static void gdn_zero(hakm_ctx *c);
 
 hakm_ctx *hakm_ctx_new(const char *path, int max_seq) {
 	hakm_ctx *c = calloc(1, sizeof(*c));
@@ -58,7 +68,27 @@ hakm_ctx *hakm_ctx_new(const char *path, int max_seq) {
 	c->ffn_dim = h->ffn_dim; c->n_layers = h->n_layers; c->vocab = h->vocab;
 	c->rope_theta = h->rope_theta; c->rms_eps = h->rms_eps;
 	c->rope_norm = (h->flags & MLF2_FLAG_ROPE_NORM) || h->arch == MLF2_ARCH_LLAMA;
+	c->rope_dim = (h->flags & MLF2_FLAG_ROPE_PART) ? (int)h->rope_dim : c->head_dim;
 	c->max_seq = max_seq; c->pos = 0;
+	for (int k = 0; k < HAKM_CKPTS; k++) c->ckpt[k].pos = -1;
+	/* a partial rope turns pairs inside the head; a GDN head fits the rows the
+	   recurrence keeps on the stack, and its conv the taps */
+	if (c->rope_dim < 2 || c->rope_dim % 2 || c->rope_dim > c->head_dim) {
+		fprintf(stderr, "hakm: rope over %d of a %d-wide head\n", c->rope_dim, c->head_dim);
+		mlf2_close(&c->model); free(c); return NULL;
+	}
+	if (h->flags & MLF2_FLAG_GDN) {
+		if (!h->ssm_k_heads || !h->ssm_v_heads || h->ssm_v_heads % h->ssm_k_heads ||
+		    !h->ssm_k_dim || h->ssm_k_dim > HAKM_MAX_SSM_DIM || !h->ssm_v_dim || h->ssm_v_dim > HAKM_MAX_SSM_DIM ||
+		    !h->ssm_conv || h->ssm_conv > HAKM_MAX_TAPS) {
+			fprintf(stderr, "hakm: bad GDN header (heads %u/%u, widths %u/%u, conv %u)\n",
+			        h->ssm_k_heads, h->ssm_v_heads, h->ssm_k_dim, h->ssm_v_dim, h->ssm_conv);
+			mlf2_close(&c->model); free(c); return NULL;
+		}
+		c->g_kh = (int)h->ssm_k_heads; c->g_vh = (int)h->ssm_v_heads;
+		c->g_kd = (int)h->ssm_k_dim; c->g_vd = (int)h->ssm_v_dim; c->g_taps = (int)h->ssm_conv;
+		c->g_qkv = 2 * c->g_kh * c->g_kd + c->g_vh * c->g_vd;
+	}
 	/* the flag and the count must agree: a count without the flag is a file
 	   from something that does not know the format, run it and logits are wrong.
 	   an expert is three tensors, so a count past that is a corrupt header */
@@ -91,8 +121,29 @@ hakm_ctx *hakm_ctx_new(const char *path, int max_seq) {
 			snprintf(nm, sizeof nm, "blk.%d." suffix, l); \
 			L->field = need(&c->model, nm); ok &= (L->field != NULL);
 		T(attn_norm, "attn_norm.weight");
-		T(wq, "attn_q.weight"); T(wk, "attn_k.weight");
-		T(wv, "attn_v.weight"); T(wo, "attn_output.weight");
+		snprintf(nm, sizeof nm, "blk.%d.ssm_out.weight", l);
+		if ((h->flags & MLF2_FLAG_GDN) && mlf2_find(&c->model, nm)) {
+			/* a GDN layer: the state is sized from the header, so each weight
+			   must have the shape the header gives it */
+			int D = c->d_model, C = c->g_qkv, VH = c->g_vh, VD = c->g_vh * c->g_vd;
+			T(ssm_qkv, "ssm_qkv.weight"); T(ssm_z, "ssm_z.weight");
+			T(ssm_beta, "ssm_beta.weight"); T(ssm_alpha, "ssm_alpha.weight");
+			T(ssm_out, "ssm_out.weight"); T(ssm_conv, "ssm_conv.weight");
+			T(ssm_dt, "ssm_dt.bias"); T(ssm_a, "ssm_a"); T(ssm_norm, "ssm_norm.weight");
+			ok = ok && shaped(L->ssm_qkv, D, C) && shaped(L->ssm_z, D, VD) && shaped(L->ssm_beta, D, VH) &&
+			     shaped(L->ssm_alpha, D, VH) && shaped(L->ssm_out, VD, D) &&
+			     f32s(L->ssm_conv, (uint64_t)c->g_taps * C) && shaped(L->ssm_conv, c->g_taps, C) &&
+			     f32s(L->ssm_dt, VH) && f32s(L->ssm_a, VH) && f32s(L->ssm_norm, c->g_vd);
+			L->kv = -1; L->gdn = c->n_gdn++;
+		} else {
+			T(wq, "attn_q.weight"); T(wk, "attn_k.weight");
+			T(wv, "attn_v.weight"); T(wo, "attn_output.weight");
+			if (h->flags & MLF2_FLAG_ATTN_GATE) {
+				T(wgate, "attn_gate.weight");
+				ok = ok && shaped(L->wgate, c->d_model, c->q_dim);
+			}
+			L->kv = c->n_kv_layers++; L->gdn = -1;
+		}
 		T(ffn_norm, "ffn_norm.weight");
 		if (!c->n_experts) { T(gate, "ffn_gate.weight"); T(up, "ffn_up.weight"); T(down, "ffn_down.weight"); }
 		else {
@@ -142,14 +193,25 @@ hakm_ctx *hakm_ctx_new(const char *path, int max_seq) {
 	c->up_buf   = calloc(F, sizeof(float));
 	c->deq      = calloc(scratch_max, sizeof(float));
 	c->logits   = calloc(V, sizeof(float));
-	c->k_cache  = calloc((size_t)c->n_layers * max_seq * KV, sizeof(hakm_kv_t));
-	c->v_cache  = calloc((size_t)c->n_layers * max_seq * KV, sizeof(hakm_kv_t));
+	/* a cache only for the layers that attend (one slot when none does) */
+	size_t kvl = (size_t)(c->n_kv_layers ? c->n_kv_layers : 1);
+	c->k_cache  = calloc(kvl * max_seq * KV, sizeof(hakm_kv_t));
+	c->v_cache  = calloc(kvl * max_seq * KV, sizeof(hakm_kv_t));
 	c->att_scores = calloc((size_t)hakm_nthreads() * att_dscratch(c), sizeof(float));
+	if (h->flags & MLF2_FLAG_ATTN_GATE) c->qgate = calloc(Q, sizeof(float));
+	if (c->n_gdn) {
+		c->g_conv = calloc((size_t)c->n_gdn * c->g_qkv * (c->g_taps - 1) + 1, sizeof(float));
+		c->g_s    = calloc((size_t)c->n_gdn * c->g_vh * c->g_kd * c->g_vd, sizeof(float));
+	}
 	if (!c->xb || !c->xn || !c->q || !c->k || !c->v || !c->att_out ||
 	    !c->gate_buf || !c->up_buf || !c->deq ||
-	    !c->k_cache || !c->v_cache || !c->logits || !c->att_scores) { hakm_ctx_free(c); return NULL; }
-	/* experts run on the batch rows even for one token, so decode needs them now */
-	if (c->n_experts && batch_scratch(c, 1) != 0) { hakm_ctx_free(c); return NULL; }
+	    !c->k_cache || !c->v_cache || !c->logits || !c->att_scores ||
+	    ((h->flags & MLF2_FLAG_ATTN_GATE) && !c->qgate) || (c->n_gdn && (!c->g_conv || !c->g_s))) {
+		hakm_ctx_free(c); return NULL;
+	}
+	/* experts and GDN layers run on the batch rows even for one token, so
+	   decode needs them now */
+	if ((c->n_experts || c->n_gdn) && batch_scratch(c, 1) != 0) { hakm_ctx_free(c); return NULL; }
 	return c;
 }
 
@@ -163,24 +225,79 @@ void hakm_ctx_free(hakm_ctx *c) {
 	free(c->batt); free(c->bgate); free(c->bup); free(c->bscores);
 	free(c->brl); free(c->bxg); free(c->bo); free(c->bgw); free(c->bgg); free(c->bsel); free(c->bidx);
 	free(c->att_scores);
+	free(c->gqkv); free(c->gz); free(c->go); free(c->gb); free(c->ga); free(c->bqg); free(c->qgate);
+	free(c->g_conv); free(c->g_s);
+	for (int k = 0; k < HAKM_CKPTS; k++) { free(c->ckpt[k].conv); free(c->ckpt[k].s); }
 	mlf2_close(&c->model);
 	free(c);
 }
 
-void hakm_reset(hakm_ctx *c) { c->pos = 0; }
+void hakm_reset(hakm_ctx *c) {
+	c->pos = 0;
+	gdn_zero(c);
+	for (int k = 0; k < HAKM_CKPTS; k++) c->ckpt[k].pos = -1;
+}
+
+static size_t gdn_conv_floats(const hakm_ctx *c) { return (size_t)c->n_gdn * c->g_qkv * (c->g_taps - 1); }
+static size_t gdn_s_floats(const hakm_ctx *c) { return (size_t)c->n_gdn * c->g_vh * c->g_kd * c->g_vd; }
+
+static void gdn_zero(hakm_ctx *c) {
+	if (!c->n_gdn) return;
+	memset(c->g_conv, 0, gdn_conv_floats(c) * sizeof(float));
+	memset(c->g_s, 0, gdn_s_floats(c) * sizeof(float));
+}
+
+int hakm_ckpt_save(hakm_ctx *c, int k) {
+	if (!c->n_gdn) return 0;
+	if (k < 0 || k >= HAKM_CKPTS) return -1;
+	hakm_ckpt *ck = &c->ckpt[k];
+	if (!ck->s) {
+		ck->conv = malloc((gdn_conv_floats(c) + 1) * sizeof(float));
+		ck->s = malloc(gdn_s_floats(c) * sizeof(float));
+		if (!ck->conv || !ck->s) { free(ck->conv); free(ck->s); ck->conv = ck->s = NULL; ck->pos = -1; return -1; }
+	}
+	memcpy(ck->conv, c->g_conv, gdn_conv_floats(c) * sizeof(float));
+	memcpy(ck->s, c->g_s, gdn_s_floats(c) * sizeof(float));
+	ck->pos = c->pos;
+	return 0;
+}
+
+int hakm_rewind(hakm_ctx *c, int p) {
+	if (p < 0) p = 0;
+	if (p > c->pos) p = c->pos;
+	if (!c->n_gdn) { c->pos = p; return p; }
+	if (p == c->pos) return p;
+	/* the tokens past p are leaving, and with them every state kept past p */
+	int best = -1;
+	for (int k = 0; k < HAKM_CKPTS; k++) {
+		if (c->ckpt[k].pos > p) c->ckpt[k].pos = -1;
+		else if (c->ckpt[k].pos > 0 && (best < 0 || c->ckpt[k].pos > c->ckpt[best].pos)) best = k;
+	}
+	if (best < 0) { gdn_zero(c); c->pos = 0; return 0; }
+	memcpy(c->g_conv, c->ckpt[best].conv, gdn_conv_floats(c) * sizeof(float));
+	memcpy(c->g_s, c->ckpt[best].s, gdn_s_floats(c) * sizeof(float));
+	c->pos = c->ckpt[best].pos;
+	return c->pos;
+}
 
 static const float *fdata(const hakm_ctx *c, const mlf2_tensor *t) {
 	return (const float *)mlf2_data(&c->model, t);
 }
 
 /* Per-head q/k norm (when the file has it), then RoPE, for one token's q and k. */
-/* q, k and v of n rows of xn in one pass over the pool */
-static void qkv(hakm_ctx *c, const layer_t *L, const float *xn, float *q, float *k, float *v, int n) {
-	float *outs[3] = { q, k, v };
-	const mlf2_tensor *ws[3] = { L->wq, L->wk, L->wv };
-	const float *bs[3] = { L->bq ? fdata(c, L->bq) : NULL, L->bk ? fdata(c, L->bk) : NULL, L->bv ? fdata(c, L->bv) : NULL };
-	int no[3] = { c->q_dim, c->kv_dim, c->kv_dim };
-	matmul_multi(3, outs, ws, bs, no, xn, &c->model, c->d_model, n, 0);
+/* q, k and v of n rows of xn in one pass over the pool, and the attention
+   gate's rows into g when the layer has one */
+static void qkv(hakm_ctx *c, const layer_t *L, const float *xn, float *q, float *k, float *v, float *g, int n) {
+	float *outs[4] = { q, k, v, g };
+	const mlf2_tensor *ws[4] = { L->wq, L->wk, L->wv, L->wgate };
+	const float *bs[4] = { L->bq ? fdata(c, L->bq) : NULL, L->bk ? fdata(c, L->bk) : NULL, L->bv ? fdata(c, L->bv) : NULL, NULL };
+	int no[4] = { c->q_dim, c->kv_dim, c->kv_dim, c->q_dim };
+	matmul_multi(L->wgate ? 4 : 3, outs, ws, bs, no, xn, &c->model, c->d_model, n, 0);
+}
+
+/* the attention output times sigmoid(gate), n values */
+static void gate_mul(float *att, const float *g, size_t n) {
+	for (size_t i = 0; i < n; i++) att[i] *= 1.0f / (1.0f + expf(-g[i]));
 }
 
 /* gate becomes silu(xn · gate) * (xn · up), n rows, one pass */
@@ -195,15 +312,17 @@ static void qk_rope(const hakm_ctx *c, const layer_t *L, float *q, float *k, int
 	int hd = c->head_dim;
 	const float *qn = L->q_norm ? fdata(c, L->q_norm) : NULL;
 	const float *kn = L->k_norm ? fdata(c, L->k_norm) : NULL;
+	/* rd < hd: the first rd of each head turn, by rd's angles (ROPE_PART) */
+	int rd = c->rope_dim;
 	float cs[HAKM_MAX_HEAD_DIM / 2], sn[HAKM_MAX_HEAD_DIM / 2];
-	rope_angles(cs, sn, hd, pos, c->rope_theta);
+	rope_angles(cs, sn, rd, pos, c->rope_theta);
 	for (int h = 0; h < c->n_heads; h++) {
 		if (qn) rmsnorm(q + h * hd, q + h * hd, qn, hd, c->rms_eps);
-		ROPE(q + h * hd, hd, cs, sn);
+		ROPE(q + h * hd, rd, cs, sn);
 	}
 	for (int h = 0; h < c->n_kv_heads; h++) {
 		if (kn) rmsnorm(k + h * hd, k + h * hd, kn, hd, c->rms_eps);
-		ROPE(k + h * hd, hd, cs, sn);
+		ROPE(k + h * hd, rd, cs, sn);
 	}
 }
 
@@ -580,6 +699,149 @@ static void moe_ffn(hakm_ctx *c, const layer_t *L, int n, const float *xn, float
 	}
 }
 
+/* ── Gated DeltaNet layers (MLF2_FLAG_GDN, Qwen3.5) ──
+   Linear attention with a state where attention keeps a cache: each value
+   head holds a k_dim x v_dim matrix S that every token decays, corrects toward
+   its value (the delta rule) and reads with its query. The recurrent form of
+   transformers' Qwen3.5 (torch_recurrent_gated_delta_rule), token by token:
+   prefill runs the same recurrence over its rows, so a batch gives decode's
+   numbers. One function does both, decode as a batch of one row */
+static float sigmoid_f(float x) { return 1.0f / (1.0f + expf(-x)); }
+/* torch's softplus: x itself past 20, where log1p(exp(x)) is x in floats */
+static float softplus_f(float x) { return x > 20.0f ? x : log1pf(expf(x)); }
+
+typedef struct { hakm_ctx *c; const layer_t *L; int n, a0, a1; } gdn_job;
+
+/* channels [a0, a1): the causal depthwise conv down the n rows, then silu, in
+   place. The state holds a channel's last taps-1 inputs, oldest first, and
+   the oldest tap weighs the oldest input */
+static void gdn_conv_run(void *arg) {
+	gdn_job *j = (gdn_job *)arg;
+	hakm_ctx *c = j->c;
+	int C = c->g_qkv, K = c->g_taps;
+	const float *w = fdata(c, j->L->ssm_conv);
+	float *st = c->g_conv + (size_t)j->L->gdn * C * (K - 1);
+	for (int ch = j->a0; ch < j->a1; ch++) {
+		float hist[HAKM_MAX_TAPS];
+		float *sc = st + (size_t)ch * (K - 1);
+		const float *wc = w + (size_t)ch * K;
+		memcpy(hist, sc, (size_t)(K - 1) * sizeof(float));
+		for (int t = 0; t < j->n; t++) {
+			float *x = c->gqkv + (size_t)t * C + ch, in = *x, y = 0.0f;
+			for (int k = 0; k < K - 1; k++) y += wc[k] * hist[k];
+			y += wc[K - 1] * in;
+			for (int k = 0; k + 2 < K; k++) hist[k] = hist[k + 1];
+			if (K > 1) hist[K - 2] = in;
+			*x = silu_f(y);
+		}
+		memcpy(sc, hist, (size_t)(K - 1) * sizeof(float));
+	}
+}
+
+/* rows [a0, a1): query and key heads to unit length (the query over sqrt(k_dim)
+   too); each value head's decay exp(a * softplus(alpha + dt)) into ga and its
+   step sigmoid(beta) into gb */
+static void gdn_prep_run(void *arg) {
+	gdn_job *j = (gdn_job *)arg;
+	hakm_ctx *c = j->c;
+	int C = c->g_qkv, KH = c->g_kh, KD = c->g_kd, VH = c->g_vh;
+	const float *dt = fdata(c, j->L->ssm_dt), *A = fdata(c, j->L->ssm_a);
+	float qs = 1.0f / sqrtf((float)KD);
+	for (int t = j->a0; t < j->a1; t++) {
+		float *row = c->gqkv + (size_t)t * C;
+		for (int h = 0; h < 2 * KH; h++) {
+			float *v = row + (size_t)h * KD, ss = 0.0f;
+			for (int i = 0; i < KD; i++) ss += v[i] * v[i];
+			float sc = 1.0f / sqrtf(ss + 1e-6f);
+			for (int i = 0; i < KD; i++) v[i] *= sc;
+			if (h < KH) for (int i = 0; i < KD; i++) v[i] *= qs;
+		}
+		float *b = c->gb + (size_t)t * VH, *a = c->ga + (size_t)t * VH;
+		for (int h = 0; h < VH; h++) {
+			b[h] = sigmoid_f(b[h]);
+			a[h] = expf(A[h] * softplus_f(a[h] + dt[h]));
+		}
+	}
+}
+
+/* value heads [a0, a1), down the rows in order: S *= decay; the delta is
+   (v - Sᵀk) * step; S += k ⊗ delta; the head's output is Sᵀq. A value head
+   reads the query and key head its group shares (v_heads / k_heads each) */
+static void gdn_rec_run(void *arg) {
+	gdn_job *j = (gdn_job *)arg;
+	hakm_ctx *c = j->c;
+	int C = c->g_qkv, KH = c->g_kh, KD = c->g_kd, VH = c->g_vh, VD = c->g_vd, grp = VH / KH;
+	float kv[HAKM_MAX_SSM_DIM], o[HAKM_MAX_SSM_DIM];
+	for (int h = j->a0; h < j->a1; h++) {
+		float *S = c->g_s + ((size_t)j->L->gdn * VH + h) * KD * VD;
+		int kh = h / grp;
+		for (int t = 0; t < j->n; t++) {
+			const float *row = c->gqkv + (size_t)t * C;
+			const float *q = row + (size_t)kh * KD, *k = row + (size_t)(KH + kh) * KD;
+			const float *v = row + (size_t)2 * KH * KD + (size_t)h * VD;
+			float dec = c->ga[(size_t)t * VH + h], step = c->gb[(size_t)t * VH + h];
+			memset(kv, 0, (size_t)VD * sizeof(float));
+			for (int i = 0; i < KD; i++) {
+				float *Si = S + (size_t)i * VD, ki = k[i];
+				for (int e = 0; e < VD; e++) { Si[e] *= dec; kv[e] += Si[e] * ki; }
+			}
+			for (int e = 0; e < VD; e++) kv[e] = (v[e] - kv[e]) * step;
+			memset(o, 0, (size_t)VD * sizeof(float));
+			for (int i = 0; i < KD; i++) {
+				float *Si = S + (size_t)i * VD, ki = k[i], qi = q[i];
+				for (int e = 0; e < VD; e++) { Si[e] += ki * kv[e]; o[e] += Si[e] * qi; }
+			}
+			memcpy(c->go + ((size_t)t * VH + h) * VD, o, (size_t)VD * sizeof(float));
+		}
+	}
+}
+
+/* rows [a0, a1): each value head's output rms-normed (by ssm_norm, the same
+   for every head), times silu(z) */
+static void gdn_norm_run(void *arg) {
+	gdn_job *j = (gdn_job *)arg;
+	hakm_ctx *c = j->c;
+	int VH = c->g_vh, VD = c->g_vd;
+	const float *w = fdata(c, j->L->ssm_norm);
+	for (int t = j->a0; t < j->a1; t++)
+		for (int h = 0; h < VH; h++) {
+			float *o = c->go + ((size_t)t * VH + h) * VD;
+			const float *z = c->gz + ((size_t)t * VH + h) * VD;
+			rmsnorm(o, o, w, VD, c->rms_eps);
+			for (int e = 0; e < VD; e++) o[e] *= silu_f(z[e]);
+		}
+}
+
+/* fn over [0, total) in a share per thread */
+static void gdn_par(hakm_ctx *c, const layer_t *L, void (*fn)(void *), int n, int total) {
+	int T = hakm_nthreads();
+	if (T > total) T = total;
+	if (T > 16) T = 16;
+	gdn_job jb[16];
+	int per = (total + T - 1) / T, nj = 0;
+	for (int t = 0; t < T; t++) {
+		int a0 = t * per, a1 = a0 + per < total ? a0 + per : total;
+		if (a0 >= a1) break;
+		jb[nj++] = (gdn_job){ c, L, n, a0, a1 };
+	}
+	hakm_parallel(fn, jb, sizeof *jb, nj);
+}
+
+/* A GDN layer over n rows of xn (normed), its output into out (which may be
+   xn: xn is read only by the first step). The state moves on by n tokens */
+static void gdn_layer(hakm_ctx *c, const layer_t *L, const float *xn, float *out, int n) {
+	int C = c->g_qkv, VH = c->g_vh, VD = c->g_vh * c->g_vd;
+	float *outs[4] = { c->gqkv, c->gz, c->gb, c->ga };
+	const mlf2_tensor *ws[4] = { L->ssm_qkv, L->ssm_z, L->ssm_beta, L->ssm_alpha };
+	int no[4] = { C, VD, VH, VH };
+	matmul_multi(4, outs, ws, NULL, no, xn, &c->model, c->d_model, n, 0);
+	gdn_par(c, L, gdn_conv_run, n, C);
+	gdn_par(c, L, gdn_prep_run, n, n);
+	gdn_par(c, L, gdn_rec_run, n, VH);
+	gdn_par(c, L, gdn_norm_run, n, n);
+	matmul_batch(out, c->go, &c->model, L->ssm_out, NULL, c->d_model, VD, n);
+}
+
 const float *hakm_forward(hakm_ctx *c, int token) {
 	int D = c->d_model, Q = c->q_dim;
 	int F = c->ffn_dim, pos = c->pos;
@@ -593,22 +855,29 @@ const float *hakm_forward(hakm_ctx *c, int token) {
 		/* 2a. attention rmsnorm */
 		rmsnorm(c->xn, c->xb, fdata(c, L->attn_norm), D, c->rms_eps);
 
-		/* 2b. QKV projections (+bias), one pass */
-		qkv(c, L, c->xn, c->q, c->k, c->v, 1);
+		if (L->gdn >= 0) {
+			/* a GDN layer in place of 2b-2f: its state, not the cache */
+			gdn_layer(c, L, c->xn, c->xn, 1);
+		} else {
+			/* 2b. QKV projections (+bias), one pass, and the gate's */
+			qkv(c, L, c->xn, c->q, c->k, c->v, c->qgate, 1);
 
-		/* 2c. q/k norm + rope on each head of q and k */
-		qk_rope(c, L, c->q, c->k, pos);
+			/* 2c. q/k norm + rope on each head of q and k */
+			qk_rope(c, L, c->q, c->k, pos);
 
-		/* 2d. write k,v into cache at this position */
-		kv_put(c, l, pos, c->k, c->v);
+			/* 2d. write k,v into cache at this position */
+			kv_put(c, L->kv, pos, c->k, c->v);
 
-		/* 2e. GQA attention over positions 0..pos. att_scores slices are
-		   max_seq rows, never ffn_dim: gate_buf once stood in and was too small
-		   whenever a model had ffn_dim < ctx, every model smaller than sho */
-		att_decode(c, l, pos, c->q, c->att_out);
+			/* 2e. GQA attention over positions 0..pos. att_scores slices are
+			   max_seq rows, never ffn_dim: gate_buf once stood in and was too small
+			   whenever a model had ffn_dim < ctx, every model smaller than sho */
+			att_decode(c, L->kv, pos, c->q, c->att_out);
+			if (L->wgate) gate_mul(c->att_out, c->qgate, (size_t)Q);
 
-		/* 2f. output proj, residual */
-		matmul(c->xn, c->att_out, &c->model, L->wo, NULL, D, Q);
+			/* 2f. output proj */
+			matmul(c->xn, c->att_out, &c->model, L->wo, NULL, D, Q);
+		}
+		/* residual */
 		for (int i = 0; i < D; i++) c->xb[i] += c->xn[i];
 
 		/* 2g. ffn rmsnorm */
@@ -641,6 +910,8 @@ static int batch_scratch(hakm_ctx *c, int cap) {
 	free(c->batt); free(c->bgate); free(c->bup); free(c->bscores);
 	free(c->brl); free(c->bxg); free(c->bo); free(c->bgw); free(c->bgg); free(c->bsel); free(c->bidx);
 	c->brl = c->bxg = c->bo = c->bgw = c->bgg = NULL; c->bsel = c->bidx = NULL;
+	free(c->gqkv); free(c->gz); free(c->go); free(c->gb); free(c->ga); free(c->bqg);
+	c->gqkv = c->gz = c->go = c->gb = c->ga = c->bqg = NULL;
 	c->bxb  = malloc((size_t)cap * D  * sizeof(float));
 	c->bxn  = malloc((size_t)cap * D  * sizeof(float));
 	c->bq   = malloc((size_t)cap * Q  * sizeof(float));
@@ -663,6 +934,16 @@ static int batch_scratch(hakm_ctx *c, int cap) {
 		c->bidx = malloc((size_t)cap * sizeof(int));
 		if (!c->brl || !c->bxg || !c->bo || !c->bgw || !c->bsel || !c->bgg || !c->bidx) { c->batch_cap = 0; return -1; }
 	}
+	if (c->n_gdn) {
+		size_t VD = (size_t)c->g_vh * c->g_vd;
+		c->gqkv = malloc((size_t)cap * c->g_qkv * sizeof(float));
+		c->gz   = malloc((size_t)cap * VD * sizeof(float));
+		c->go   = malloc((size_t)cap * VD * sizeof(float));
+		c->gb   = malloc((size_t)cap * c->g_vh * sizeof(float));
+		c->ga   = malloc((size_t)cap * c->g_vh * sizeof(float));
+		if (!c->gqkv || !c->gz || !c->go || !c->gb || !c->ga) { c->batch_cap = 0; return -1; }
+	}
+	if (c->qgate && !(c->bqg = malloc((size_t)cap * Q * sizeof(float)))) { c->batch_cap = 0; return -1; }
 	c->batch_cap = cap;
 	return 0;
 }
@@ -729,11 +1010,18 @@ static void batch_layers(hakm_ctx *c, const int *toks, int n) {
 		/* 2a. attention rmsnorm */
 		rows_par(c, L, ROW_ATT_NORM, l, pos0, n);
 
-		/* 2b. QKV projections (+bias), batched, one pass */
-		qkv(c, L, c->bxn, c->bq, c->bk, c->bv, n);
+		if (L->gdn >= 0) {
+			/* a GDN layer in place of 2b-2f, its rows in order through the state */
+			gdn_layer(c, L, c->bxn, c->bxn, n);
+			rows_par(c, L, ROW_RESID_NORM, l, pos0, n);
+			goto ffn;
+		}
+
+		/* 2b. QKV projections (+bias), batched, one pass, and the gate's */
+		qkv(c, L, c->bxn, c->bq, c->bk, c->bv, c->bqg, n);
 
 		/* 2c. q/k norm + rope, 2d. cache write, per token */
-		rows_par(c, L, ROW_ROPE, l, pos0, n);
+		rows_par(c, L, ROW_ROPE, L->kv, pos0, n);
 
 		/* 2e. GQA attention — token b attends 0..pos0+b (causal; all batch k/v
 		   already in cache, the loop bound is the mask). Rows are independent
@@ -745,13 +1033,15 @@ static void batch_layers(hakm_ctx *c, const int *toks, int n) {
 			if (T > n) T = n;
 			att_job aj[16];
 			for (int t = 0; t < T; t++)
-				aj[t] = (att_job){ c, l, t, n, pos0, NULL, NULL, NULL, T, &next };
+				aj[t] = (att_job){ c, L->kv, t, n, pos0, NULL, NULL, NULL, T, &next };
 			hakm_parallel(att_batch_run, aj, sizeof(att_job), T);
 		}
+		if (L->wgate) gate_mul(c->batt, c->bqg, (size_t)n * Q);
 
 		/* 2f. output proj, residual, 2g. ffn rmsnorm */
 		matmul_batch(c->bxn, c->batt, &c->model, L->wo, NULL, D, Q, n);
 		rows_par(c, L, ROW_RESID_NORM, l, pos0, n);
+	ffn:
 
 		/* 2h. routed experts, before the dense ffn (it overwrites bxn and bgate) */
 		if (c->n_experts) moe_ffn(c, L, n, c->bxn, c->bxb);

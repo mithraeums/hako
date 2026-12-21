@@ -36,7 +36,9 @@ typedef struct {
 	float    rep_penalty; /* repetition penalty; <=1 => off (default off) */
 	int      rep_window;  /* recent tokens penalized (default 64) */
 	int      think;   /* 1 lets a qwen3 model reason first; 0 (default) hands
-	                     it an empty <think> block, its non-thinking mode */
+	                     it an empty <think> block, its non-thinking mode.
+	                     qwen3.5 gets its <think> opened (it would close it at
+	                     once), and the reply starts "<think>\n" as qwen3's does */
 } hakm_params;
 
 void hakm_params_default(hakm_params *p);
@@ -49,6 +51,11 @@ void          hakm_session_close(hakm_session *s);
 
 /* Model info for banners / discovery. Safe to call after open. */
 const char *hakm_session_arch(const hakm_session *s);   /* e.g. "qwen2" */
+/* How the model calls a tool, from its chat template: "qwen-xml" (Qwen3.5),
+ * "qwen-json" (Qwen2.5, Qwen3), "unset" (the file does not say) or "unknown"
+ * (newer than this engine). What `hakm MODEL --info` prints as tools=, for a
+ * host that links the engine and has no --info to run. */
+const char *hakm_session_tools(const hakm_session *s);
 int         hakm_session_ctxlen(const hakm_session *s);  /* max_seq */
 
 /* Stop the turn in flight, hakm_serve's or hakm_chat's: a prefill ends after

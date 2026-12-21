@@ -50,6 +50,7 @@ static int fails = 0;
 static hakm_ctx *ctx_new(int n_layers, int kv_dim, int max_seq) {
 	hakm_ctx *c = calloc(1, sizeof(*c));
 	c->n_layers = n_layers; c->kv_dim = kv_dim; c->max_seq = max_seq;
+	c->n_kv_layers = n_layers;   /* every layer attends, as hakm_ctx_new counts them */
 	c->n_kv_heads = 2; c->head_dim = kv_dim / 2;
 	c->k_cache = calloc((size_t)n_layers * max_seq * kv_dim, sizeof(hakm_kv_t));
 	c->v_cache = calloc((size_t)n_layers * max_seq * kv_dim, sizeof(hakm_kv_t));

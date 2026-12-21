@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.14-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.14"/></a>
+  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.15-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.15"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/deps-libc%20%2B%20libm%20%2B%20pthread-ece7da?style=flat-square&labelColor=14130f" alt="deps"/>
   <img src="https://img.shields.io/badge/runtime-no%20llama.cpp%20%C2%B7%20no%20ollama-ece7da?style=flat-square&labelColor=14130f" alt="no llama.cpp / no ollama"/>
@@ -43,7 +43,7 @@
 
 <table>
   <tr>
-    <td width="33%" valign="top"><b>From scratch.</b><br/><sub>Own safetensors and GGUF → MLF2 converters, own quantizer, own Q4_K/Q6_K/Q8_0 kernels (AVX2, NEON, plain C), own byte-level BPE, own forward pass (qwen2, qwen3, llama, experts), own trainer. No ggml, no llama.cpp, no torch.</sub></td>
+    <td width="33%" valign="top"><b>From scratch.</b><br/><sub>Own safetensors and GGUF → MLF2 converters, own quantizer, own Q4_K/Q6_K/Q8_0 kernels (AVX2, NEON, plain C), own byte-level BPE, own forward pass (qwen2, qwen3, qwen3.5, llama, experts), own trainer. No ggml, no llama.cpp, no torch.</sub></td>
     <td width="33%" valign="top"><b>Three deps.</b><br/><sub>libc + libm + pthread. That is the whole stack. <code>make</code> builds <code>./hakm</code> on Linux / macOS / FreeBSD / Windows (MinGW).</sub></td>
     <td width="33%" valign="top"><b>Resident + fast.</b><br/><sub><code>--serve</code> keeps the model warm and reuses the KV prefix across turns. Faster than llama.cpp on the same CPU and file, prompts and writing; the 3B writes <code>12.6 tok/s</code> on a 4-core i3.</sub></td>
   </tr>
@@ -60,7 +60,7 @@ resident and reuses the KV cache), and [hako-edit](https://github.com/mithraeums
 (the editor) reaches it through the agent. You can also run it directly.
 
 - **No ggml, no llama.cpp, no torch, no ollama.** The loader, the k-quant +
-  int8 kernels, the BPE tokenizer, and the forward pass (qwen2, qwen3, llama) are all
+  int8 kernels, the BPE tokenizer, and the forward pass (qwen2, qwen3, qwen3.5, llama) are all
   hand-written C11. libc + libm + pthread is the entire runtime.
 - **Own container format: MLF2.** `tools/hf2mlf.py` turns a Hugging Face folder
   (safetensors) into a native MLF2 file once, and `tools/gguf2mlf.py` does the same
@@ -68,8 +68,8 @@ resident and reuses the KV cache), and [hako-edit](https://github.com/mithraeums
   arch params in a fixed 128-byte header. `hakm quantize` makes it small. The
   runtime mmaps it; RSS is just activations + KV cache.
 - **Runs the real weights.** Qwen2.5-Coder **3B** (`hako-sho`) and **7B**
-  (`hako-koi`) and the Qwen3 models generate end to end: greedy + sampling,
-  ChatML, multi-turn, tool-call dialect. Dequantization is **bit-exact** vs an
+  (`hako-koi`), the Qwen3 models and Qwen3.5 (its Gated DeltaNet layers)
+  generate end to end: greedy + sampling, ChatML, multi-turn, tool-call dialect. Dequantization is **bit-exact** vs an
   independent Python reimpl.
 - **CPU first, measured.** The goal is owning the stack on the hardware people
   already have. On a 4-core i3-8100 it reads prompts and writes faster than
@@ -168,7 +168,9 @@ Flags: `-n` new-tokens · `-t` temp (0 = greedy) · `-p` top_p · `-k` top_k ·
      nobody up and the bits do not depend on the thread count.
    - `model.c`: one forward pass for every file (features come from the file, not
      the arch name): **GQA**, q/k norm, QKV bias, routed experts, an f16 KV cache
-     kept head by head, lm_head (tied on 3B, `output.weight` on 7B+). Attention
+     kept head by head, lm_head (tied on 3B, `output.weight` on 7B+), and
+     Qwen3.5's **Gated DeltaNet** layers (a fixed-size state, kept at checkpoints
+     since it cannot step back), gated attention and rope on part of the head. Attention
      reads each key and value once for every query head that shares it, written
      once over eight-float vectors (one AVX2 register, two NEON), and a prompt
      read in one batch gives the logits of one read token by token, to the bit.
@@ -197,13 +199,17 @@ Flags: `-n` new-tokens · `-t` temp (0 = greedy) · `-p` top_p · `-k` top_k ·
 
 ## Validated
 
-Runs the real **Qwen2.5-Coder 3B and 7B** and **Qwen3** weights end to end
+Runs the real **Qwen2.5-Coder 3B and 7B**, **Qwen3** and **Qwen3.5** weights end to end
 (greedy + sampling, ChatML, multi-turn REPL, `--serve`):
 
 - **3B** (`hako-sho`): qwen2 · 36 layers · d_model 2048 · 16/2 heads (GQA) · ffn
   11008 · vocab 151936 · tied embeddings.
 - **7B** (`hako-koi`): qwen2 · 28 layers · d_model 3584 · 28/4 heads (GQA) · ffn
   18944 · vocab 152064 · **untied** (`output.weight`).
+- **Qwen3.5 0.8B**: qwen35 · 24 layers (18 Gated DeltaNet, 6 attention) · d_model
+  1024 · 8/2 heads of 256, rope on 64 · vocab 248320 · tied. Logits 3.5e-05 of the
+  largest from a numpy pass in doubles; a tool round trip reads the tokens
+  Hugging Face's tokenizer gives.
 
 Quant correctness gate: dequantization **bit-exact** vs `tests/q_ref.py` (Q4_K +
 Q6_K, maxdiff 0.0); the one-row dots held to the dequantized rows in double (worst 8e-8, relative), and
@@ -252,8 +258,12 @@ blending them, and every number above is warm, same file, same machine.
 
 ## Change Log
 
-### Latest: engine v0.0.14 (and v0.0.13, v0.0.12, v0.0.11, v0.0.10)
+### Latest: engine v0.0.15 (and v0.0.14 back to v0.0.10)
 
+- **Qwen3.5 runs**: its Gated DeltaNet layers and gated attention, converted from
+  Hugging Face by `tools/hf2mlf.py` and held to a pass in doubles on the real
+  0.8B. Tool calls come back in its XML form, it thinks when asked, and
+  `hakm MODEL --info` tells hako which prompt it takes.
 - **Checked for a clean Windows**: the release fails any `hakm.exe` that imports
   a DLL a stock Windows lacks, and smoke-tests it on a stock PATH, where a
   runner's own copies can't hide a missing one.
@@ -308,7 +318,9 @@ Earlier versions, and the full detail: [CHANGELOG.md](CHANGELOG.md).
 ## Known gaps
 
 - **Tokenizer pretokenizer is simplified** (whitespace-delimited; merges, symbols and special
-  tokens are correct), so digit and punctuation runs can split differently from the reference.
+  tokens are correct), so runs of spaces (indentation), digits and punctuation can split
+  differently from the reference. A Qwen3.5 model's tags in text come out as their ids, as
+  the reference gives them; other models' as pieces.
 
 <p align="center"><sub><b>—— VIII ——</b></sub></p>
 
@@ -319,7 +331,7 @@ src/loader.c       mmap MLF2, resolve tensors, refuse damaged files
 src/quant.c        Q4_K / Q6_K / Q8_0 dequant + int8 fast dot (bit-exact)
 src/quantize.c     float → f16 / bf16 / Q8_0 / Q4_K / Q6_K, and `hakm quantize`
 src/nn.c           rmsnorm, softmax, SiLU, rope, matmul, vector exp, worker pool
-src/model.c        the forward pass (qwen2 / qwen3 / llama / hako, experts): GQA, KV cache, batched prefill, grouped attn
+src/model.c        the forward pass (qwen2 / qwen3 / qwen3.5 / llama / hako, experts): GQA, KV cache, GDN, batched prefill, grouped attn
 src/gpu.c          the opt-in OpenCL matmuls and training kernels (make GPU=1)
 src/bpe.c          byte-level BPE (encode + decode)
 src/sample.c       temp / top-k / top-p / greedy, repetition penalty

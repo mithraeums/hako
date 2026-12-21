@@ -44,6 +44,9 @@ extern "C" {
  *   qwen2  neox rope (i, i+d/2), q/k/v bias
  *   llama  norm rope (2i, 2i+1), no bias — also mistral, smollm, tinyllama
  *   qwen3  neox rope, no bias, q/k norm, head_dim 128 at every size
+ *   qwen35 Qwen3.5: three Gated DeltaNet layers to one attention layer (GDN),
+ *          the attention output gated (ATTN_GATE), rope on a quarter of each
+ *          head (ROPE_PART), q/k norm
  * Files written before ROPE_NORM existed say llama by arch id alone; the engine
  * still reads them that way. */
 enum mlf2_arch {
@@ -51,12 +54,26 @@ enum mlf2_arch {
 	MLF2_ARCH_LLAMA = 1,
 	MLF2_ARCH_QWEN3 = 2,
 	MLF2_ARCH_HAKO  = 3,
+	MLF2_ARCH_QWEN35 = 4,
 	MLF2_ARCH_COUNT
 };
 
 static inline const char *mlf2_arch_name(uint32_t a) {
-	static const char *const n[MLF2_ARCH_COUNT] = { "qwen2", "llama", "qwen3", "hako" };
+	static const char *const n[MLF2_ARCH_COUNT] = { "qwen2", "llama", "qwen3", "hako", "qwen35" };
 	return a < MLF2_ARCH_COUNT ? n[a] : "?";
+}
+
+/* header.tools: the tool-call dialect the model's chat template teaches, so the
+ * agent writes its prompt to match (the arch cannot say: Qwen3-Coder is qwen3
+ * and calls tools as Qwen3.5 does). qwen-json: <tool_call>{"name": ...,
+ * "arguments": {...}}</tool_call> (Qwen2.5, Qwen3). qwen-xml: <tool_call>
+ * <function=NAME><parameter=KEY>value</parameter></function></tool_call>
+ * (Qwen3-Coder, Qwen3.5). unset: the file does not say (written before the
+ * field, or a template without tools); the agent keeps its own default */
+enum { MLF2_TOOLS_UNSET = 0, MLF2_TOOLS_QWEN_JSON = 1, MLF2_TOOLS_QWEN_XML = 2, MLF2_TOOLS_COUNT };
+static inline const char *mlf2_tools_name(uint32_t t) {
+	static const char *const n[MLF2_TOOLS_COUNT] = { "unset", "qwen-json", "qwen-xml" };
+	return t < MLF2_TOOLS_COUNT ? n[t] : "unknown";
 }
 
 /* Tensor element types — values MUST match ggml_type so the converter copies
@@ -91,9 +108,25 @@ static inline const char *mlf2_type_name(uint32_t t) {
  * the plain blk.L.ffn_* tensors, when present, are a shared expert every token runs.
  * a flag (not a version bump) so an older engine refuses the file by the rule below */
 #define MLF2_FLAG_MOE         (1u << 3)
+/* Gated DeltaNet layers (linear attention with a recurrent state, Qwen3.5): a
+ * layer with blk.L.ssm_out.weight is one, every other layer is attention. Its
+ * tensors: ssm_qkv [d_model x (2*k_heads*k_dim + v_heads*v_dim)], ssm_z
+ * [d_model x v_heads*v_dim], ssm_beta and ssm_alpha [d_model x v_heads],
+ * ssm_conv [conv x the qkv width] (f32, a causal depthwise conv, oldest tap
+ * first), ssm_dt.bias [v_heads], ssm_a [v_heads] (= -exp(A_log), f32),
+ * ssm_norm.weight [v_dim] (plain, not zero-centered) and ssm_out [v_heads*v_dim
+ * x d_model]. The sizes are the header's ssm_* fields */
+#define MLF2_FLAG_GDN         (1u << 4)
+/* attention output gated per element: out *= sigmoid(x · blk.L.attn_gate.weight)
+ * before attn_output, the gate as wide as the attention (n_heads * head_dim) */
+#define MLF2_FLAG_ATTN_GATE   (1u << 5)
+/* rope turns only the first header.rope_dim of each head (the rest pass
+ * through), its angles by rope_dim: Qwen3.5's partial_rotary_factor */
+#define MLF2_FLAG_ROPE_PART   (1u << 6)
 /* A bit outside this mask is a feature this engine does not implement: the file
  * is refused rather than run without it, which would give wrong logits. */
-#define MLF2_FLAGS_KNOWN      (MLF2_FLAG_QKV_BIAS | MLF2_FLAG_TIED_EMBED | MLF2_FLAG_ROPE_NORM | MLF2_FLAG_MOE)
+#define MLF2_FLAGS_KNOWN      (MLF2_FLAG_QKV_BIAS | MLF2_FLAG_TIED_EMBED | MLF2_FLAG_ROPE_NORM | MLF2_FLAG_MOE | \
+                               MLF2_FLAG_GDN | MLF2_FLAG_ATTN_GATE | MLF2_FLAG_ROPE_PART)
 
 typedef struct __attribute__((packed)) {
 	char     magic[4];        /* "MLF2" */
@@ -118,7 +151,14 @@ typedef struct __attribute__((packed)) {
 	uint32_t eos_id;
 	uint32_t n_experts;       /* routed experts per layer; 0 = dense (MLF2_FLAG_MOE) */
 	uint32_t n_experts_used;  /* experts each token runs, top-k of the router */
-	uint8_t  reserved[28];
+	uint32_t rope_dim;        /* MLF2_FLAG_ROPE_PART: the dims of a head rope turns */
+	uint32_t ssm_k_heads;     /* MLF2_FLAG_GDN: query/key heads of a GDN layer */
+	uint32_t ssm_v_heads;     /* its value heads, a multiple of ssm_k_heads */
+	uint32_t ssm_k_dim;       /* query/key head width */
+	uint32_t ssm_v_dim;       /* value head width */
+	uint32_t ssm_conv;        /* causal conv taps */
+	uint8_t  tools;           /* MLF2_TOOLS_*: how the chat template has the model call a tool */
+	uint8_t  reserved[3];
 } mlf2_header;
 #ifdef __cplusplus
 static_assert(sizeof(mlf2_header) == 128, "mlf2_header is 128 bytes on disk");

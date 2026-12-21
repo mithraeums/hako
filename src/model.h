@@ -24,7 +24,20 @@ typedef struct {
 	const mlf2_tensor *gate, *up, *down;      /* dense ffn; in a moe file the shared expert, or NULL */
 	const mlf2_tensor *router;                /* moe: ffn_gate_inp [E x d_model], else NULL */
 	const mlf2_tensor **ex;                   /* moe: 3E tensors, gate/up/down of expert e at 3e */
+	const mlf2_tensor *wgate;                 /* ATTN_GATE: attn_gate [q_dim x d_model], else NULL */
+	/* a Gated DeltaNet layer (MLF2_FLAG_GDN) has these and no attention tensors */
+	const mlf2_tensor *ssm_qkv, *ssm_z, *ssm_beta, *ssm_alpha, *ssm_out;
+	const mlf2_tensor *ssm_conv, *ssm_dt, *ssm_a, *ssm_norm;   /* f32 */
+	int kv;                                   /* the layer's slot in the KV cache, -1 in a GDN layer */
+	int gdn;                                  /* its GDN state, -1 in an attention layer */
 } layer_t;
+
+/* GDN states kept to go back to (hakm_rewind): a recurrent state cannot step
+   back a token the way a KV cache does */
+#define HAKM_CKPTS 4
+typedef struct { int pos; float *conv, *s; } hakm_ckpt;
+#define HAKM_MAX_SSM_DIM 256   /* a GDN head's width: the recurrence keeps rows of it on the stack */
+#define HAKM_MAX_TAPS    8     /* a GDN conv's taps */
 
 typedef struct hakm_ctx {
 	hakm_model model;
@@ -35,7 +48,18 @@ typedef struct hakm_ctx {
 	int d_model, n_heads, n_kv_heads, head_dim, q_dim, kv_dim, ffn_dim, n_layers, vocab;
 	float rope_theta, rms_eps;
 	int rope_norm;              /* rope pairs (2i, 2i+1), else neox */
+	int rope_dim;               /* dims of a head rope turns: head_dim, less with ROPE_PART */
 	int n_experts, n_used;      /* routed experts per layer and top-k; 0 = dense */
+	int n_kv_layers;            /* layers with a KV cache: all but the GDN ones */
+
+	/* Gated DeltaNet: layers, query/key and value heads, their widths, conv
+	   taps, and the conv's width (both query and key heads, then the values) */
+	int n_gdn, g_kh, g_vh, g_kd, g_vd, g_taps, g_qkv;
+	/* each GDN layer's state after pos tokens: a conv channel's last taps-1
+	   inputs, oldest first [n_gdn][g_qkv][g_taps-1], and each value head's
+	   S [n_gdn][g_vh][g_kd][g_vd] */
+	float *g_conv, *g_s;
+	hakm_ckpt ckpt[HAKM_CKPTS];
 
 	int max_seq, pos;            /* KV cache capacity + next write position */
 	/* [n_layers][n_kv_heads][max_seq][head_dim] each: a head's positions are one
@@ -60,6 +84,12 @@ typedef struct hakm_ctx {
 	   source row and gate [cap]. gate/up reuse bgate/bup */
 	float *brl, *bxg, *bo, *bgw, *bgg;
 	int   *bsel, *bidx;
+	/* gdn rows (cap >= 1, decode runs them too): the conv's input and output
+	   [cap*g_qkv], z and the heads' output [cap*g_vh*g_vd], beta and alpha
+	   [cap*g_vh], then the decay and the update strength each value head takes */
+	float *gqkv, *gz, *go, *gb, *ga;
+	/* the attention gate's rows (ATTN_GATE) [cap*q_dim], decode's in qgate */
+	float *bqg, *qgate;
 	int    batch_cap;
 
 	/* per-thread attention score rows for threaded decode attention
@@ -67,7 +97,8 @@ typedef struct hakm_ctx {
 	float *att_scores;
 } hakm_ctx;
 
-/* where kv head h of layer l starts in k_cache and v_cache */
+/* where kv head h of cache slot l starts in k_cache and v_cache: the slot is
+   the layer in a model without GDN layers, layer_t.kv in one with them */
 static inline size_t hakm_kv_off(const hakm_ctx *c, int l, int h) {
 	return ((size_t)l * c->n_kv_heads + h) * c->max_seq * c->head_dim;
 }
@@ -87,10 +118,21 @@ const float *hakm_forward(hakm_ctx *c, int token);
  * or if nothing fits). Use for prompt prefill; decode stays token-at-a-time. */
 const float *hakm_forward_batch(hakm_ctx *c, const int *toks, int n);
 
-/* Reset position to 0 (new sequence). */
 /* Run n tokens as one batch and return the summed negative log-likelihood of
  * toks[i+1] given toks[0..i], for i from `from` to n-2 (natural log). The
  * scoring half of perplexity; -1 on failure. Advances the position like a
  * forward pass. */
 double hakm_score_batch(hakm_ctx *c, const int *toks, int n, int from);
+/* Reset position to 0 (new sequence). */
 void hakm_reset(hakm_ctx *c);
+
+/* Go back to position p (p <= pos), as a caller that keeps the first p tokens
+ * does. A KV cache just forgets the rest; a GDN state cannot, so a model with
+ * GDN layers goes back to the latest checkpoint at or before p, or to 0, and
+ * drops the checkpoints past p. Returns the position it landed on: the caller
+ * feeds its tokens from there to p again. */
+int  hakm_rewind(hakm_ctx *c, int p);
+/* Keep the GDN state at pos in checkpoint slot k (0 .. HAKM_CKPTS-1), to come
+ * back to with hakm_rewind. 0 done or nothing to keep (no GDN layers), -1 out
+ * of memory. */
+int  hakm_ckpt_save(hakm_ctx *c, int k);

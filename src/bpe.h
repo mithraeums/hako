@@ -11,7 +11,9 @@ void      tok_free(hakm_tok *t);
 /* Encode UTF-8 text into token ids. Returns count, or -1 on overflow.
  * NOTE: uses a simplified GPT2 pretokenizer (whitespace-delimited pieces with
  * a leading-space marker) — exact for space-separated text without runs of
- * punctuation; good enough for completion smokes. */
+ * punctuation; good enough for completion smokes. A qwen3.5 model's tags
+ * (<tool_call>, <think>, ... never <|im_start|>) come out as their ids, as
+ * Hugging Face finds them in text. */
 int tok_encode(const hakm_tok *t, const char *text, int *out, int max);
 
 /* Decode one token id, appending its bytes to `out` (returns bytes written). */

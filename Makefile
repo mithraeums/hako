@@ -107,6 +107,11 @@ $(B)/test_attn: tests/test_attn.c src/model.c src/loader.c src/quant.c src/nn.c 
 $(B)/test_arch: tests/test_arch.c src/model.c src/loader.c src/quant.c src/nn.c $(wildcard src/*.h include/*.h) | $(B)
 	$(CC) $(TCFLAGS) $(ARCH) -o $@ tests/test_arch.c src/model.c src/loader.c src/quant.c src/nn.c -lm -lpthread
 
+# Gated DeltaNet layers (Qwen3.5) vs a plain reference: decode, batch, scoring,
+# going back to a checkpoint, the gate and the partial rope, the files refused
+$(B)/test_gdn: tests/test_gdn.c src/model.c src/loader.c src/quant.c src/nn.c $(wildcard src/*.h include/*.h) | $(B)
+	$(CC) $(TCFLAGS) $(ARCH) -o $@ tests/test_gdn.c src/model.c src/loader.c src/quant.c src/nn.c -lm -lpthread
+
 # the trainer: gradients vs finite differences, the engine scoring its file,
 # the BPE through the engine's encoder, checkpoints. ASan.
 $(B)/test_train: tests/test_train.c $(TRAIN_SRC) src/model.c $(wildcard src/*.h include/*.h) | $(B)
@@ -177,12 +182,22 @@ SAN := $(shell printf 'int main(void){return 0;}\n' | $(CC) -fsanitize=address,u
 # The ASan gates, one command. Built as files, RUN every time: with the run
 # inside the build rule, a second `make test` said "nothing to be done" and
 # tested nothing.
-test: $(B)/test_attn $(B)/test_arch $(B)/test_train $(B)/test_iloss $(B)/test_quantize $(B)/test_kvc $(B)/test_q8 $(B)/test_load $(B)/test_sample $(B)/test_serve $(B)/test_threads werror-check wire-check
+test: $(B)/test_attn $(B)/test_arch $(B)/test_gdn $(B)/test_train $(B)/test_iloss $(B)/test_quantize $(B)/test_kvc $(B)/test_q8 $(B)/test_load $(B)/test_sample $(B)/test_serve $(B)/test_threads werror-check wire-check
 	@[ -n "$(SAN)" ] || echo "test: this compiler has no ASan/UBSan — running the tests without them"
-	@$(B)/test_attn && HAKM_THREADS=6 $(B)/test_attn && $(B)/test_arch && $(B)/test_train && $(B)/test_iloss && $(B)/test_quantize && $(B)/test_kvc && $(B)/test_q8 && $(B)/test_load && $(B)/test_sample && $(B)/test_serve
+	@$(B)/test_attn && HAKM_THREADS=6 $(B)/test_attn && $(B)/test_arch && $(B)/test_gdn && HAKM_THREADS=3 $(B)/test_gdn && $(B)/test_train && $(B)/test_iloss && $(B)/test_quantize && $(B)/test_kvc && $(B)/test_q8 && $(B)/test_load && $(B)/test_sample && $(B)/test_serve
 	@d=$$(HAKM_THREADS=1 $(B)/test_threads) && for t in 2 3 4 6; do [ "$$(HAKM_THREADS=$$t $(B)/test_threads)" = "$$d" ] || \
 		{ echo "test_threads: $$t threads give other bits than 1"; exit 1; }; done && \
 	echo "test_threads: a matmul gives the same bits at 1, 2, 3, 4 and 6 threads"
+
+# Qwen3.5 end to end without a download: a tiny checkpoint laid out as Hugging
+# Face ships one, through tools/hf2mlf.py and the engine, against a numpy
+# reference from transformers' code (skips without numpy). Not in `make test`:
+# it builds ./hakm, and release.yml's `make ARCH=` after `make test` would ship
+# that native binary. Gitflow's check.sh runs it
+$(B)/logits: tests/logits.c src/model.c src/loader.c src/quant.c src/nn.c $(wildcard src/*.h include/*.h) | $(B)
+	$(CC) $(CFLAGS) -o $@ tests/logits.c src/model.c src/loader.c src/quant.c src/nn.c $(LDLIBS)
+qwen35-check: $(B)/logits hakm
+	@python3 tests/qwen35_ref.py $(B)/logits ./hakm
 
 # hako reads the serve wire's version from `hakm --version`: the number there
 # must be the one hakm_api.h defines (HAKM_WIRE), so a bump reaches the agent.
@@ -279,5 +294,5 @@ wasi-check:
 	for f in $(WASI_SRC); do $(WASI_DIR)/bin/clang $(WASI_CFLAGS) -Werror -c $$f -o /dev/null || exit 1; done; \
 	echo "wasi-check: the trainer's files compile for wasm32-wasip1 (Spelaeum's page)"
 
-.PHONY: wire-check all clean lib ios ios-check wasi-check test train arm-check werror-check $(TESTS)
+.PHONY: wire-check all clean lib ios ios-check wasi-check test train arm-check werror-check qwen35-check $(TESTS)
 lib: $(LIBA)

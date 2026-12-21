@@ -82,7 +82,7 @@ static int fill_header(kvc_header *h, const hakm_ctx *c, const char *model_path,
 	if (model_ident(model_path, &h->model_size, &h->model_mtime) != 0) return -1;
 	memcpy(h->magic, KVC_MAGIC, 4);
 	h->version   = KVC_VERSION;
-	h->n_layers  = (uint32_t)c->n_layers;
+	h->n_layers  = (uint32_t)c->n_kv_layers;   /* the layers with a cache: all of them without GDN */
 	h->kv_dim    = (uint32_t)c->kv_dim;
 	h->elem_size = (uint32_t)sizeof(hakm_kv_t);
 	h->n_prefix  = (uint32_t)n;
@@ -159,7 +159,7 @@ static int read_rows(hakm_ctx *c, FILE *f, int stored, int p) {
 	long skip = (long)((size_t)(stored - p) * c->head_dim * sizeof(hakm_kv_t));
 	int ok = 1;
 	for (int kv = 0; kv < 2; kv++)
-		for (int l = 0; ok && l < c->n_layers; l++)
+		for (int l = 0; ok && l < c->n_kv_layers; l++)
 			for (int h = 0; ok && h < c->n_kv_heads; h++) {
 				hakm_kv_t *dst = (kv ? c->v_cache : c->k_cache) + hakm_kv_off(c, l, h);
 				ok = fread(dst, 1, span, f) == span && (!skip || fseek(f, skip, SEEK_CUR) == 0);
@@ -167,8 +167,11 @@ static int read_rows(hakm_ctx *c, FILE *f, int stored, int p) {
 	return ok;
 }
 
+/* a model with GDN layers is a miss and is never written: a file holds the
+   cache of the attention layers, and the GDN states would be missing from it.
+   They join the file later (state checkpoints on disk) */
 int kvc_load(hakm_ctx *c, const char *model_path, const int *toks, int n) {
-	if (!kvc_enabled() || n <= 0 || n > c->max_seq) return 0;
+	if (!kvc_enabled() || c->n_gdn || n <= 0 || n > c->max_seq) return 0;
 	char path[1200];
 	if (!kvc_path(path, sizeof(path), c, model_path, toks, n)) return 0;
 	FILE *f = fopen(path, "rb");
@@ -195,7 +198,7 @@ int kvc_load(hakm_ctx *c, const char *model_path, const int *toks, int n) {
 }
 
 int kvc_load_live(hakm_ctx *c, const char *model_path, const int *toks, int n) {
-	if (!kvc_enabled() || n <= 0) return 0;
+	if (!kvc_enabled() || c->n_gdn || n <= 0) return 0;
 	char path[1200];
 	kvc_header want, got;
 	if (fill_header(&want, c, model_path, toks, n) != 0 || !entry_path(path, sizeof(path), &want, 1)) return 0;
@@ -232,7 +235,7 @@ static int write_entry(const hakm_ctx *c, const char *path, const kvc_header *h,
 	      && fwrite(toks, sizeof(int), (size_t)n, f) == (size_t)n;
 	size_t span = (size_t)n * c->head_dim * sizeof(hakm_kv_t);
 	for (int kv = 0; kv < 2; kv++)
-		for (int l = 0; ok && l < c->n_layers; l++)
+		for (int l = 0; ok && l < c->n_kv_layers; l++)
 			for (int hd = 0; ok && hd < c->n_kv_heads; hd++)
 				ok = fwrite((kv ? c->v_cache : c->k_cache) + hakm_kv_off(c, l, hd), 1, span, f) == span;
 	ok = (fclose(f) == 0) && ok;
@@ -242,7 +245,7 @@ static int write_entry(const hakm_ctx *c, const char *path, const kvc_header *h,
 }
 
 int kvc_save(const hakm_ctx *c, const char *model_path, const int *toks, int n) {
-	if (!kvc_enabled() || n <= 0 || n > c->pos) return -1;
+	if (!kvc_enabled() || c->n_gdn || n <= 0 || n > c->pos) return -1;
 	char path[1200];
 	kvc_header h;
 	if (fill_header(&h, c, model_path, toks, n) != 0 || !entry_path(path, sizeof(path), &h, 0)) return -1;
@@ -250,7 +253,7 @@ int kvc_save(const hakm_ctx *c, const char *model_path, const int *toks, int n) 
 }
 
 int kvc_save_live(const hakm_ctx *c, const char *model_path, const int *toks, int n) {
-	if (!kvc_enabled() || n <= 0 || n > c->pos) return -1;
+	if (!kvc_enabled() || c->n_gdn || n <= 0 || n > c->pos) return -1;
 	char path[1200];
 	kvc_header h;
 	if (fill_header(&h, c, model_path, toks, n) != 0 || !entry_path(path, sizeof(path), &h, 1)) return -1;

@@ -517,7 +517,7 @@ static void q_worker(void *arg) {
 /* one tensor of a matmul_multi, cut into `chunks` chunks (SwiGLU's up has
    none of its own: each gate chunk does the same rows of up) */
 typedef struct { const mlf2_tensor *w; const float *bias; float *out; int n_out, chunks; } mm_seg;
-typedef struct { mm_job base; int nseg, silu, total; int *next; mm_seg seg[3]; } mm_multi_job;
+typedef struct { mm_job base; int nseg, silu, total; int *next; mm_seg seg[HAKM_MM_MULTI]; } mm_multi_job;
 
 static void mm_seg_rows(const mm_multi_job *mj, const mm_seg *sg, int r0, int r1) {
 	mm_job j = mj->base;
@@ -590,7 +590,7 @@ static void mm_cpu(int n, float *const *outs, const mlf2_tensor *const *ws, cons
 		xqp = MM_XQ; xsp = MM_XS; axsp = MM_AXS;
 	}
 
-	mm_seg seg[3];
+	mm_seg seg[HAKM_MM_MULTI];
 	int total = 0, next = 0;
 	for (int k = 0; k < n; k++) {
 		int ch = silu && k == 1 ? 0 : (n_outs[k] + MM_CHUNK - 1) / MM_CHUNK;
@@ -625,7 +625,7 @@ static void mm_cpu(int n, float *const *outs, const mlf2_tensor *const *ws, cons
 void matmul_multi(int n, float *const *outs, const mlf2_tensor *const *ws, const float *const *biases,
                   const int *n_outs, const float *x, const hakm_model *m, int n_in, int B, int silu) {
 #ifdef HAKM_GPU
-	int cpu[3], nc = 0;
+	int cpu[HAKM_MM_MULTI], nc = 0;
 	for (int k = 0; k < n; k++)
 		if (gpu_matmul(outs[k], x, m, ws[k], biases ? biases[k] : NULL, n_outs[k], n_in, B) != 0) cpu[nc++] = k;
 	if (nc < n) {   /* some went to the GPU: the rest one by one, SwiGLU after */

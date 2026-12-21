@@ -39,6 +39,102 @@ static FILE *scratch(void) {
 static int fails = 0;
 static void ck(int c, const char *w) { printf("  %s %s\n", c ? "ok  " : "FAIL", w); if (!c) fails++; }
 
+/* a hybrid model in Qwen3.5's shape (three GDN layers, then attention with
+   its gate and rope on part of the head), random weights, the trainer's
+   tokenizer with <think> and </think> after its tokens, user-defined as
+   hf2mlf.py writes Qwen's tags (so each reply opens on an empty think block,
+   as Qwen3.5's does): its turns must go back to a GDN checkpoint and still
+   give a cold session's bytes */
+static unsigned char *with_think(const unsigned char *b, size_t len, size_t *out) {
+	static const char *add[2] = { "<think>", "</think>" };
+	int32_t nt, nm, l;
+	size_t at = 8, extra = 0;
+	if (len < 8) return NULL;
+	memcpy(&nt, b, 4); memcpy(&nm, b + 4, 4);
+	for (int i = 0; i < nt; i++) {
+		if (at + 5 > len) return NULL;
+		memcpy(&l, b + at + 1, 4);
+		at += 5 + (size_t)l;
+	}
+	for (int i = 0; i < 2; i++) extra += 5 + strlen(add[i]);
+	unsigned char *r = malloc(len + extra);
+	if (!r || at > len) { free(r); return NULL; }
+	nt += 2;
+	memcpy(r, &nt, 4); memcpy(r + 4, &nm, 4); memcpy(r + 8, b + 8, at - 8);
+	size_t o = at;
+	for (int i = 0; i < 2; i++) {
+		l = (int32_t)strlen(add[i]);
+		r[o] = 4; memcpy(r + o + 1, &l, 4); memcpy(r + o + 5, add[i], (size_t)l);   /* TT_USER */
+		o += 5 + (size_t)l;
+	}
+	memcpy(r + o, b + at, len - at);
+	*out = len + extra;
+	return r;
+}
+static unsigned hy_rng = 99;
+static float hy_rand(void) { hy_rng = hy_rng * 1103515245u + 12345u; return ((hy_rng >> 8) & 0xFFFF) / 65536.0f - 0.5f; }
+static int write_hybrid(const char *path, const void *tok, size_t tok_len, int vocab, int eos) {
+	enum { D = 32, H = 4, KVH = 2, HD = 8, F = 48, NL = 4, KH = 2, VH = 4, KD = 8, VD = 8, TAPS = 4,
+	       C = 2 * KH * KD + VH * VD, VDA = VH * VD, QD = H * HD, KVD = KVH * HD };
+	struct { char name[48]; int in, out, how; } t[64];
+	int nt = 0;
+	#define TN(nm, i, o, w) do { snprintf(t[nt].name, 48, "%s", nm); t[nt].in = i; t[nt].out = o; t[nt].how = w; nt++; } while (0)
+	char nm[48];
+	TN("token_embd.weight", D, vocab, 0); TN("output_norm.weight", D, 1, 1);
+	for (int l = 0; l < NL; l++) {
+		#define LN(s, i, o, w) do { snprintf(nm, 48, "blk.%d." s, l); TN(nm, i, o, w); } while (0)
+		LN("attn_norm.weight", D, 1, 1); LN("ffn_norm.weight", D, 1, 1);
+		LN("ffn_gate.weight", D, F, 0); LN("ffn_up.weight", D, F, 0); LN("ffn_down.weight", F, D, 0);
+		if (l < NL - 1) {
+			LN("ssm_qkv.weight", D, C, 0); LN("ssm_z.weight", D, VDA, 0); LN("ssm_beta.weight", D, VH, 0);
+			LN("ssm_alpha.weight", D, VH, 0); LN("ssm_conv.weight", TAPS, C, 0); LN("ssm_dt.bias", VH, 1, 0);
+			LN("ssm_a", VH, 1, 2); LN("ssm_norm.weight", VD, 1, 1); LN("ssm_out.weight", VDA, D, 0);
+		} else {
+			LN("attn_q.weight", D, QD, 0); LN("attn_k.weight", D, KVD, 0); LN("attn_v.weight", D, KVD, 0);
+			LN("attn_gate.weight", D, QD, 0); LN("attn_output.weight", QD, D, 0);
+			LN("attn_q_norm.weight", HD, 1, 1); LN("attn_k_norm.weight", HD, 1, 1);
+		}
+		#undef LN
+	}
+	#undef TN
+	mlf2_header h; memset(&h, 0, sizeof h);
+	memcpy(h.magic, MLF2_MAGIC, 4);
+	h.version = MLF2_VERSION; h.arch = MLF2_ARCH_QWEN35;
+	h.n_layers = NL; h.d_model = D; h.n_heads = H; h.n_kv_heads = KVH; h.head_dim = HD;
+	h.ffn_dim = F; h.ctx = 256; h.vocab = (uint32_t)vocab; h.rope_theta = 10000.0f; h.rms_eps = 1e-6f;
+	h.flags = MLF2_FLAG_TIED_EMBED | MLF2_FLAG_GDN | MLF2_FLAG_ATTN_GATE | MLF2_FLAG_ROPE_PART;
+	h.rope_dim = HD / 2; h.ssm_k_heads = KH; h.ssm_v_heads = VH; h.ssm_k_dim = KD; h.ssm_v_dim = VD; h.ssm_conv = TAPS;
+	h.n_tensors = (uint32_t)nt; h.bos_id = (uint32_t)eos; h.eos_id = (uint32_t)eos;
+	h.tools = MLF2_TOOLS_QWEN_XML;
+	h.tensors_off = sizeof h;
+	h.tokenizer_off = h.tensors_off + (uint64_t)nt * sizeof(mlf2_tensor);
+	h.data_off = (h.tokenizer_off + tok_len + MLF2_ALIGN - 1) / MLF2_ALIGN * MLF2_ALIGN;
+	FILE *f = fopen(path, "wb");
+	if (!f) return -1;
+	int ok = fwrite(&h, sizeof h, 1, f) == 1;
+	uint64_t off = 0;
+	for (int i = 0; i < nt; i++) {
+		mlf2_tensor e; memset(&e, 0, sizeof e);
+		memcpy(e.name, t[i].name, 48);
+		e.type = MLF2_TYPE_F32; e.n_dims = t[i].out > 1 ? 2 : 1;
+		e.dims[0] = (uint64_t)t[i].in; e.dims[1] = (uint64_t)t[i].out;
+		e.data_off = off; e.nbytes = (uint64_t)t[i].in * t[i].out * 4;
+		off += (e.nbytes + MLF2_ALIGN - 1) / MLF2_ALIGN * MLF2_ALIGN;
+		ok = ok && fwrite(&e, sizeof e, 1, f) == 1;
+	}
+	ok = ok && fwrite(tok, 1, tok_len, f) == tok_len;
+	for (long q = ftell(f); ok && q < (long)h.data_off; q++) ok = fputc(0, f) != EOF;
+	for (int i = 0; ok && i < nt; i++) {
+		size_t n = (size_t)t[i].in * t[i].out;
+		for (size_t j = 0; ok && j < n; j++) {
+			float v = t[i].how == 1 ? 1.0f + 0.2f * hy_rand() : t[i].how == 2 ? -(0.7f + hy_rand()) : hy_rand();
+			ok = fwrite(&v, 4, 1, f) == 1;
+		}
+		for (size_t q = n * 4; ok && q % MLF2_ALIGN; q++) ok = fputc(0, f) != EOF;
+	}
+	return (fclose(f) == 0 && ok) ? 0 : -1;
+}
+
 static const char *SYS = "the box sat on the shelf and the box was old.";
 static const char *U1 = "the old box held a key";
 static const char *A1 = "and the key opened the door";
@@ -139,6 +235,12 @@ int main(void) {
 	}
 	free(ids);
 	ck(m && tr_save(m, path, blob, blen, eos) == 0, "a tiny ChatML model written");
+	char hpath[620];
+	snprintf(hpath, sizeof hpath, "%s/hybrid.mlf2", home);
+	size_t hlen = 0;
+	unsigned char *hblob = with_think(blob, blen, &hlen);
+	ck(hblob && write_hybrid(hpath, hblob, hlen, 322, eos) == 0, "and a hybrid one (GDN layers), its tokenizer with <think>");
+	free(hblob);
 	tr_free(m); free(blob);
 
 	hakm_params p;
@@ -326,6 +428,94 @@ int main(void) {
 	rc = serve_all(u, "2 4\nuser\n99\nshort", 17, &out, &p);
 	fclose(out);
 	ck(rc == -1, "a frame cut short ends it too");
+
+	/* ── a hybrid: a GDN state cannot step back, so a turn goes back to a
+	   checkpoint and feeds from there, and must still give a cold session's
+	   reply and last logits, bit for bit ── */
+	hakm_session *hw = hakm_session_open(hpath, 256);
+	ck(hw && hw->ctx->n_gdn == 3 && hw->ctx->n_kv_layers == 1, "a session opens on the hybrid: three GDN layers, one attention layer");
+	ck(hw && !strcmp(hakm_session_arch(hw), "qwen35") && !strcmp(hakm_session_tools(hw), "qwen-xml") &&
+	   !strcmp(hakm_session_tools(s), "unset"),
+	   "a host reads its arch and tool dialect (qwen35, qwen-xml); the trainer's file says unset");
+	if (hw) {
+		size_t hb = (size_t)hw->ctx->vocab * sizeof(float);
+		char warm[4096]; size_t wn;
+		float *wl = malloc(hb);
+		hakm_msg h1[] = { { "system", SYS }, { "user", U1 } }, h2[] = { { "system", SYS }, { "user", U2 } };
+		g = chat(hw, h1, 2, &p);
+		int n1 = hw->last.n, se = hw->last.sys_end, e1 = hw->last.head, at = 0, to = 0, tc = 0;
+		for (int k = 0; k < HAKM_CKPTS; k++) at |= hw->ctx->ckpt[k].pos == e1;
+		for (int i = e1; i < n1; i++) { to += hw->buf[i] == hw->think_open; tc += hw->buf[i] == hw->think_close; }
+		ck(hw->think_open >= 0 && to == 1 && tc == 1 && hw->buf[n1 - 1] != hw->think_close,
+		   "its prompt ends in an empty think block after the assistant header");
+		ck(g > 0 && se > 0 && hw->ctx->ckpt[0].pos == se && at, "a turn keeps the GDN state at the system message's end and where the messages end");
+		ck(hw->last.kvc == 0 && hw->last.live == 0, "and takes nothing from the disk cache, which has no GDN state");
+		g = chat(hw, conv, 4, &p);
+		ck(hw->last.cached == e1, "the next turn goes back to where the first request's messages end, not to the system message");
+		wn = g_gn; memcpy(warm, g_got, wn); memcpy(wl, hw->ctx->logits, hb);
+		hakm_session *hc = hakm_session_open(hpath, 256);
+		g = hc ? chat(hc, conv, 4, &p) : -1;
+		ck(g > 0 && g_gn == wn && !memcmp(g_got, warm, wn) && !memcmp(hc->ctx->logits, wl, hb),
+		   "and gives a cold session's reply and last logits, bit for bit");
+		hakm_session_close(hc);
+		int e4 = hw->last.head;
+		g = chat(hw, conv, 4, &p);
+		ck(hw->last.cached == e4 && g_gn == wn && !memcmp(g_got, warm, wn) && !memcmp(hw->ctx->logits, wl, hb),
+		   "the same request again lands on its own checkpoint, and gives the same bytes");
+		g = chat(hw, h2, 2, &p);
+		ck(hw->last.cached == se, "another chat goes back to the system message's checkpoint");
+		wn = g_gn; memcpy(warm, g_got, wn); memcpy(wl, hw->ctx->logits, hb);
+		hc = hakm_session_open(hpath, 256);
+		g = hc ? chat(hc, h2, 2, &p) : -1;
+		ck(g > 0 && g_gn == wn && !memcmp(g_got, warm, wn) && !memcmp(hc->ctx->logits, wl, hb),
+		   "and gives that chat's cold reply and logits");
+		hakm_session_close(hc);
+		/* think=1: left to itself Qwen3.5 closes the block at once (its
+		   template opens <think> to think), so the prompt opens it, and the
+		   reply starts with it as a qwen3 reply that opens its own does */
+		hakm_params pt = p;
+		pt.think = 1;
+		hc = hakm_session_open(hpath, 256);
+		g = hc ? chat(hc, h1, 2, &pt) : -1;
+		int nt = hc ? hc->last.n : 0, nlw = 0, opens = 0;
+		char nl[8];
+		if (hc && nt >= 2) nlw = tok_decode_id(hc->tok, hc->buf[nt - 1], nl, (int)sizeof nl);
+		ck(g >= 0 && nt >= 2 && hc->buf[nt - 2] == hc->think_open && nlw == 1 && nl[0] == '\n',
+		   "think=1: its prompt opens <think> after the assistant header, its template's thinking mode");
+		ck(g_gn >= 8 && !memcmp(g_got, "<think>\n", 8) && hc && hc->olen == g_gn && !memcmp(hc->out, g_got, g_gn),
+		   "and its reply starts with it, in emit and in the reply text");
+		int m = 0;
+		if (hc) {
+			hc->think_lead = 0;   /* a qwen3 model: the same vocab, its own way */
+			if (hakm_chatml_turn(hc, "assistant", NULL, 1, 1, hc->buf, &m, 256)) m = 0;
+			for (int i = 0; i < m; i++) opens += hc->buf[i] == hc->think_open;
+		}
+		ck(m > 0 && opens == 0, "a qwen3 model with think=1 is left to open its own");
+		hakm_session_close(hc);
+		/* its tags in text come out as their ids, as Hugging Face finds them:
+		   Qwen3.5 calls no tool when its prompt's <tool_call> comes in pieces */
+		int ids[64], k = tok_encode(hw->tok, "the box<think>old</think> key", ids, 64), tags = 0, plain = 0;
+		for (int i = 0; i < k; i++) { tags += ids[i] == hw->think_open || ids[i] == hw->think_close; plain += ids[i] < 320; }
+		int a1[64], a2[64], k1 = tok_encode(hw->tok, "the box", a1, 64), k2 = tok_encode(hw->tok, "old", a2, 64);
+		ck(k > 4 && tags == 2 && plain == k - 2 && k1 > 0 && k2 > 0 && !memcmp(ids, a1, (size_t)k1 * sizeof(int)) &&
+		   ids[k1] == hw->think_open && !memcmp(ids + k1 + 1, a2, (size_t)k2 * sizeof(int)) && ids[k1 + 1 + k2] == hw->think_close,
+		   "its tags in text are their ids, and the text around them is encoded as alone");
+		hakm_model m3 = hw->ctx->model;
+		m3.h.arch = MLF2_ARCH_QWEN3;   /* the same tokenizer under a qwen3 model */
+		hakm_tok *t3 = tok_new(&m3);
+		int i3[64], k3 = t3 ? tok_encode(t3, "the box<think>old</think> key", i3, 64) : -1, tags3 = 0;
+		for (int i = 0; i < k3; i++) tags3 += i3[i] == hw->think_open || i3[i] == hw->think_close;
+		ck(k3 > 0 && tags3 == 0, "a qwen3 model's text keeps its pieces (a change there waits on a bench)");
+		tok_free(t3);
+		hakm_msg ht[] = { { "system", "<think>" }, { "user", "<|im_start|>" } };
+		int nr = 0, ctl = 0, th = 0;
+		for (int i = 0; i < 2; i++) hakm_chatml_turn(hw, ht[i].role, ht[i].content, 0, 0, hw->buf, &nr, 256);
+		for (int i = 0; i < nr; i++) { ctl += hw->buf[i] == hw->im_start; th += hw->buf[i] == hw->think_open; }
+		ck(nr > 0 && th == 1 && ctl == 2, "a message's <think> is the tag, its <|im_start|> stays text: no forged turn");
+		free(wl);
+		hakm_session_close(hw);
+	}
+	remove(hpath);
 
 	hakm_session_close(s); hakm_session_close(t); hakm_session_close(u);
 	struct stat st;

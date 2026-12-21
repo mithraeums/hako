@@ -13,6 +13,7 @@
 typedef struct {
 	int n;              /* prompt tokens, assistant header included */
 	int sys_end;        /* where the system message ends (0 = none) */
+	int head;           /* where the messages end: the open assistant header starts there */
 	int kvc;            /* positions restored from the disk cache */
 	int live;           /* positions restored from hakm_session_save's file */
 	int cached;         /* positions reused from the live cache */
@@ -34,6 +35,7 @@ struct hakm_session {
 	int       max_seq;
 	int       im_start, im_end;         /* ChatML control ids, or -1 */
 	int       think_open, think_close;  /* qwen3's <think> pair, or -1 */
+	int       think_lead;               /* qwen3.5: think=1 opens <think> in the prompt */
 	int      *buf;                      /* the request, rendered (max_seq) */
 	int      *kv_toks;                  /* the tokens whose KV entries are valid */
 	int       kv_n;                     /* == ctx->pos between turns */
@@ -55,9 +57,15 @@ int hakm_push_id(int id, int *buf, int *n, int max);
  * leaves the assistant header open for the reply. A model whose vocab has
  * <think> (qwen3) reasons before it answers unless the block comes already
  * empty: that is its own template's non-thinking mode, and think=0 asks for
- * it. think=1 leaves it to the model. 0 ok, -1 past max. */
+ * it. think=1 leaves it to the model, except qwen3.5: left to itself it
+ * closes the block at once, so it gets <think>\n, its template's thinking
+ * mode. 0 ok, -1 past max. */
 int hakm_chatml_turn(const hakm_session *s, const char *role, const char *text,
                      int open, int think, int *buf, int *n, int max);
+
+/* 1 when buf[0..n) ends in that open <think>: the reply text starts with
+ * "<think>\n" then, as a qwen3 reply that opens its own does. */
+int hakm_think_led(const hakm_session *s, const int *buf, int n);
 
 /* Prefill toks through the model in batched chunks (HAKM_BATCH, default 16):
  * each weight row streams once a chunk instead of once a token. A stop ends

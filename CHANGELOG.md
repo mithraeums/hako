@@ -2,6 +2,19 @@
 
 All notable changes to the hako engine (`hakm`).
 
+## [v0.0.15] - 2026-12-21
+
+### added
+- **Qwen3.5 runs**, its text model, the small dense sizes (0.8B to 9B): Gated DeltaNet layers in three of every four (a fixed-size state each token decays and corrects, after a short causal conv), attention with a sigmoid gate on its output, q/k norm and rope on a quarter of each head, and the zero-centered norms. held to a numpy pass in doubles written from transformers' `modeling_qwen3_5.py`: on the real Qwen3.5-0.8B at bf16 the logits are 3.5e-05 of the largest from it, a prompt read at once and token by token alike. q8_0 keeps the same top five, and q4_k's perplexity is 5% over bf16's (11.10 against 10.55; q8_0 10.58)
+- `tools/hf2mlf.py` converts `qwen3_5` and `qwen3_5_text` folders: the text model only (the vision tower and the MTP head are left out), the (1 + w) norms folded, q_proj split into the query and the gate, `A_log` as its negative exponent, the conv kept f32. the eos is the chat's `<|im_end|>` from tokenizer_config.json, not the config's `<|endoftext|>`
+- the header carries the chat template's tool dialect, and `hakm MODEL --info` prints it on stdout, alone: `arch=qwen35 tools=qwen-xml` (qwen-json for Qwen's JSON calls, unset for a template with none). hako picks its Qwen3.5 prompt by it; an older hakm prints nothing there, which hako reads as the Qwen3 prompt. `hakm_session_tools()` gives the same to an app that links the engine
+- `hakm quantize` keeps a GDN layer's conv at f32, and its beta and alpha rows at q8_0 under q4_k and q6_k: they are small, and every token goes through them
+- a GDN state cannot step back as a cache can, so a turn goes back to a kept state and reads on from there: one where the system message ends (another chat) and one where the messages end (the next turn, or the same request again). a warm turn gives a cold session's reply and last logits to the bit. the disk cache holds no GDN state, so a hybrid model takes nothing from it
+- with think on, a Qwen3.5 prompt opens `<think>` as its template does: left to itself the model closes the block at once and never reasons. the reply then starts with `<think>` and a newline, as a Qwen3 reply that opens its own does, so hako reads both the same way
+- a Qwen3.5 model's tags in text are their ids, as Hugging Face finds them: `<tool_call>`, `<tool_response>`, `<think>` and their ends, never `<|im_start|>` or `<|im_end|>` (text cannot forge a turn). its tool prompt names `<tool_call>` in the system message, and as plain pieces the 0.8B answered without calling the tool. now a tool round trip reads the same 357 tokens Hugging Face's tokenizer gives, and the call comes back in Qwen3.5's XML form, the reply ending at `</tool_call>`. other models keep their pieces until a bench says the change helps them
+- `make qwen35-check`: a tiny Qwen3.5 laid out as Hugging Face ships one, converted and run against the numpy pass (1e-6), the tools byte from three templates, and the `--info` line. the engine's gates run it; `make test` does not, since it builds `./hakm`, which the release's next `make` would ship as it is
+- `test_gdn` (28 checks against a pass in doubles, at 1 and 3 threads), and hybrid blocks in `test_serve` (the kept states, warm against cold to the bit, think on, the tags) and `test_quantize`. each fails on the code before it
+
 ## [v0.0.14] - 2026-12-20
 
 ### added

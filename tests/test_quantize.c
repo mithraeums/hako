@@ -46,32 +46,41 @@ static float naive_q4k(const float *x) {
 	return (float)sqrt(e / s);
 }
 
-/* a one-layer moe file: router, an expert gate and an expert down, each 256
-   wide so q4_k fits, all f32 */
+/* a one-layer file of f32 tensors of 512 values each, all of w. moe: a
+   router, an expert gate and an expert down, each 256 wide so q4_k fits.
+   gdn: a GDN layer's conv (four taps wide), its beta and alpha rows and its
+   qkv, the last three 256 wide */
 static const char *const MOE_NAMES[3] = { "blk.0.ffn_gate_inp.weight", "blk.0.ffn_gate.0.weight", "blk.0.ffn_down.0.weight" };
-static void write_moe(const char *path, const float *w) {
-	enum { C = 256, R = 2 };
+static const char *const GDN_NAMES[4] = { "blk.0.ssm_conv.weight", "blk.0.ssm_beta.weight", "blk.0.ssm_alpha.weight", "blk.0.ssm_qkv.weight" };
+static void write_layer(const char *path, int gdn, const float *w) {
+	int n = gdn ? 4 : 3;
 	mlf2_header h; memset(&h, 0, sizeof h);
 	memcpy(h.magic, MLF2_MAGIC, 4);
-	h.version = MLF2_VERSION; h.arch = MLF2_ARCH_HAKO; h.n_layers = 1; h.d_model = C;
-	h.flags = MLF2_FLAG_TIED_EMBED | MLF2_FLAG_MOE; h.n_experts = 2; h.n_experts_used = 2;
-	h.n_tensors = 3; h.tensors_off = sizeof h;
-	h.tokenizer_off = h.tensors_off + 3 * sizeof(mlf2_tensor);
+	h.version = MLF2_VERSION; h.n_layers = 1; h.d_model = 256;
+	if (gdn) {
+		h.arch = MLF2_ARCH_QWEN35; h.flags = MLF2_FLAG_TIED_EMBED | MLF2_FLAG_GDN;
+		h.rope_dim = 16; h.ssm_k_heads = 1; h.ssm_v_heads = 2; h.ssm_k_dim = 32; h.ssm_v_dim = 32; h.ssm_conv = 4;
+	} else {
+		h.arch = MLF2_ARCH_HAKO; h.flags = MLF2_FLAG_TIED_EMBED | MLF2_FLAG_MOE; h.n_experts = 2; h.n_experts_used = 2;
+	}
+	h.n_tensors = (uint32_t)n; h.tensors_off = sizeof h;
+	h.tokenizer_off = h.tensors_off + (uint64_t)n * sizeof(mlf2_tensor);
 	h.data_off = (h.tokenizer_off + 8 + 31) / 32 * 32;
 	FILE *f = fopen(path, "wb");
 	if (!f) return;
 	fwrite(&h, sizeof h, 1, f);
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < n; i++) {
 		mlf2_tensor t; memset(&t, 0, sizeof t);
-		snprintf(t.name, sizeof t.name, "%s", MOE_NAMES[i]);
-		t.type = MLF2_TYPE_F32; t.n_dims = 2; t.dims[0] = C; t.dims[1] = R;
-		t.data_off = (uint64_t)i * C * R * 4; t.nbytes = C * R * 4;
+		snprintf(t.name, sizeof t.name, "%s", gdn ? GDN_NAMES[i] : MOE_NAMES[i]);
+		int cols = gdn && i == 0 ? 4 : 256;
+		t.type = MLF2_TYPE_F32; t.n_dims = 2; t.dims[0] = (uint64_t)cols; t.dims[1] = (uint64_t)(512 / cols);
+		t.data_off = (uint64_t)i * 512 * 4; t.nbytes = 512 * 4;
 		fwrite(&t, sizeof t, 1, f);
 	}
 	uint32_t z[2] = { 0, 0 };
 	fwrite(z, sizeof z, 1, f);
 	for (long p = ftell(f); p < (long)h.data_off; p++) fputc(0, f);
-	for (int i = 0; i < 3; i++) fwrite(w, 4, C * R, f);
+	for (int i = 0; i < n; i++) fwrite(w, 4, 512, f);
 	fclose(f);
 }
 
@@ -129,7 +138,7 @@ int main(void) {
 	{
 		const char *in = tmp_path("hakm-test-quantize-moe.mlf2"), *out = tmp_path("hakm-test-quantize-moe.q4.mlf2");
 		for (int i = 0; i < 512; i++) x[i] = gauss() * 0.02f;
-		write_moe(in, x);
+		write_layer(in, 0, x);
 		hakm_model m;
 		int ok = hakm_quantize(in, out, "q4_k") == 0 && mlf2_open(out, &m) == 0;
 		ck(ok, "a moe file quantizes to q4_k");
@@ -139,6 +148,34 @@ int main(void) {
 			ck(g && g->type == MLF2_TYPE_Q4_K, "an expert's gate goes to q4_k");
 			ck(d && d->type == MLF2_TYPE_Q6_K, "an expert's down gets the ffn_down q6_k rule");
 			ck(m.h.flags & MLF2_FLAG_MOE && m.h.n_experts == 2 && m.h.n_experts_used == 2, "the expert header survives");
+			mlf2_close(&m);
+		}
+		remove(in); remove(out);
+	}
+
+	/* a GDN layer's conv stays f32 at every type (the engine reads it as f32,
+	   and four taps fill no block), its beta and alpha rows keep q8_0 under the
+	   k-quants (one per value head: the step and the decay of the whole state),
+	   and its qkv quantizes by the usual rule */
+	for (int k = 0; k < 2; k++) {
+		const char *want = k ? "f16" : "q4_k";
+		const char *in = tmp_path("hakm-test-quantize-gdn.mlf2"), *out = tmp_path("hakm-test-quantize-gdn.q.mlf2");
+		for (int i = 0; i < 512; i++) x[i] = gauss() * 0.02f;
+		write_layer(in, 1, x);
+		hakm_model m;
+		int ok = hakm_quantize(in, out, want) == 0 && mlf2_open(out, &m) == 0;
+		char what[96];
+		snprintf(what, sizeof what, "a GDN file quantizes to %s", want);
+		ck(ok, what);
+		if (ok) {
+			const mlf2_tensor *cv = mlf2_find(&m, GDN_NAMES[0]), *b = mlf2_find(&m, GDN_NAMES[1]),
+			                  *a = mlf2_find(&m, GDN_NAMES[2]), *q = mlf2_find(&m, GDN_NAMES[3]);
+			ck(cv && cv->type == MLF2_TYPE_F32 && !memcmp(mlf2_data(&m, cv), x, 512 * 4), "  its conv (ssm_conv) stays f32, bit for bit");
+			int bt = k ? MLF2_TYPE_F16 : MLF2_TYPE_Q8_0;
+			ck(b && a && (int)b->type == bt && (int)a->type == bt, k ? "  beta and alpha go to f16, as asked" : "  beta and alpha keep q8_0");
+			ck(q && (int)q->type == (k ? MLF2_TYPE_F16 : MLF2_TYPE_Q4_K), k ? "  the qkv goes to f16" : "  the qkv goes to q4_k");
+			ck((m.h.flags & MLF2_FLAG_GDN) && m.h.rope_dim == 16 && m.h.ssm_k_heads == 1 && m.h.ssm_v_heads == 2 &&
+			   m.h.ssm_k_dim == 32 && m.h.ssm_v_dim == 32 && m.h.ssm_conv == 4, "  the GDN header survives");
 			mlf2_close(&m);
 		}
 		remove(in); remove(out);
