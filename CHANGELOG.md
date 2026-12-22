@@ -9,6 +9,7 @@ All notable changes to the hako engine (`hakm`).
 - every chunk ran the vocab matmul on its last row, and only the last chunk's logits were read: on Qwen3.5-0.8B, whose 248,320-word vocabulary is a large share of a small model, that was a tenth of the prefill. `hakm_prefill_batch` runs a chunk without it
 - `HAKM_BATCH` defaults to 64: since the packed kernels, eight weight rows packed once serve four times the rows. 128 gains 4% more, and a stop waits for the chunk under way
 - `test_serve` pins one vocab matmul a prefill, one the context cuts short too, and the logits a single batch gives, bit for bit. the counts fail on the code before it
+- a release's page on GitHub says what is in it, from its section here: it had only a link to the diff
 
 ## [v0.0.16] - 2026-12-22
 
