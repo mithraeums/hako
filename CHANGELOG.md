@@ -2,6 +2,14 @@
 
 All notable changes to the hako engine (`hakm`).
 
+## [v0.0.17] - 2026-12-22
+
+### changed
+- **prompts go in about 1.5 times as fast**: a prefill runs 64 tokens a chunk instead of 16, and only the chunk that ends it runs the vocab matmul. on a 4-core iMac a 2,400-token prompt takes 30 s instead of 48 on hako-sho (3B) and 44 s instead of 66 on Qwen3-4B, and Qwen3.5-0.8B's 5,328-token system message 18.6 s instead of 28.6. the replies came out the same, byte for byte, in every run
+- every chunk ran the vocab matmul on its last row, and only the last chunk's logits were read: on Qwen3.5-0.8B, whose 248,320-word vocabulary is a large share of a small model, that was a tenth of the prefill. `hakm_prefill_batch` runs a chunk without it
+- `HAKM_BATCH` defaults to 64: since the packed kernels, eight weight rows packed once serve four times the rows. 128 gains 4% more, and a stop waits for the chunk under way
+- `test_serve` pins one vocab matmul a prefill, one the context cuts short too, and the logits a single batch gives, bit for bit. the counts fail on the code before it
+
 ## [v0.0.16] - 2026-12-22
 
 ### added

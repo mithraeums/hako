@@ -67,10 +67,12 @@ int hakm_chatml_turn(const hakm_session *s, const char *role, const char *text,
  * "<think>\n" then, as a qwen3 reply that opens its own does. */
 int hakm_think_led(const hakm_session *s, const int *buf, int n);
 
-/* Prefill toks through the model in batched chunks (HAKM_BATCH, default 16):
- * each weight row streams once a chunk instead of once a token. A stop ends
- * it between chunks; ctx->pos says how far it got. Returns the last logits,
- * NULL when nothing went in. */
+/* Prefill toks through the model in batched chunks (HAKM_BATCH, default 64):
+ * each weight row streams once a chunk instead of once a token, and only the
+ * chunk that ends the feed (or fills the context) runs the vocab matmul. A
+ * stop ends it between chunks; ctx->pos says how far it got. Returns the
+ * logits after the last token that went in, NULL when a stop or a failed
+ * chunk cut the feed short, or nothing went in. */
 const float *hakm_feed(hakm_session *s, const int *toks, int n);
 
 double hakm_wall(void);

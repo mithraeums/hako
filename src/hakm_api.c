@@ -158,18 +158,24 @@ static void add_msg(hakm_session *s, int i, const char *role, const char *text,
 
 const float *hakm_feed(hakm_session *s, const int *toks, int n)
 {
+	/* 64, not 16 since the packed kernels: eight weight rows packed once serve
+	   four times the rows, so a 2,400-token prefill takes 30 s instead of 44 on
+	   the 3B (4-core iMac), 44 instead of 65 on qwen3-4b. 128 adds 4%, and a
+	   stop waits for the chunk under way */
 	static int B = 0;
 	if (!B) {
 		const char *e = getenv("HAKM_BATCH");
-		B = (e && atoi(e) > 0) ? atoi(e) : 16;
+		B = (e && atoi(e) > 0) ? atoi(e) : 64;
 	}
 	hakm_ctx *c = s->ctx;
 	const float *lg = NULL;
 	for (int i = 0; i < n && c->pos < c->max_seq && !stop_asked(s); ) {
 		int chunk = n - i < B ? n - i : B;
-		const float *t = hakm_forward_batch(c, toks + i, chunk);
-		if (!t) break;
-		lg = t;
+		/* the logits of the chunk that ends the feed, or fills the context,
+		   are the only ones read: the rest skip the vocab matmul */
+		if (i + chunk < n && chunk < c->max_seq - c->pos) {
+			if (!hakm_prefill_batch(c, toks + i, chunk)) break;
+		} else if (!(lg = hakm_forward_batch(c, toks + i, chunk))) break;
 		i += chunk;
 	}
 	return lg;

@@ -894,6 +894,7 @@ const float *hakm_forward(hakm_ctx *c, int token) {
 	/* 3. final norm + lm_head (out_weight == tok_embd when tied, else output.weight) */
 	rmsnorm(c->xn, c->xb, fdata(c, c->out_norm), D, c->rms_eps);
 	matmul(c->logits, c->xn, &c->model, c->out_weight, NULL, c->vocab, D);
+	c->n_head++;
 
 	c->pos++;
 	return c->logits;
@@ -1052,19 +1053,27 @@ static void batch_layers(hakm_ctx *c, const int *toks, int n) {
 
 }
 
+int hakm_prefill_batch(hakm_ctx *c, const int *toks, int n) {
+	if (n > c->max_seq - c->pos) n = c->max_seq - c->pos;
+	if (n <= 0) return 0;
+	if (n == 1) { hakm_forward(c, toks[0]); return 1; }
+	if (batch_scratch(c, n) != 0) return 0;
+	batch_layers(c, toks, n);
+	c->pos += n;
+	return n;
+}
+
 const float *hakm_forward_batch(hakm_ctx *c, const int *toks, int n) {
 	if (n > c->max_seq - c->pos) n = c->max_seq - c->pos;
-	if (n <= 0) return NULL;
 	if (n == 1) return hakm_forward(c, toks[0]);
-	if (batch_scratch(c, n) != 0) return NULL;
-	batch_layers(c, toks, n);
+	if (!hakm_prefill_batch(c, toks, n)) return NULL;
 	/* final norm + lm_head — LAST token only (the rest of the batch only
 	   needed to populate the KV cache; skipping their vocab matmul saves ~10%
 	   of prefill compute on the 3B). */
 	int D = c->d_model;
 	rmsnorm(c->xn, c->bxb + (size_t)(n - 1) * D, fdata(c, c->out_norm), D, c->rms_eps);
 	matmul(c->logits, c->xn, &c->model, c->out_weight, NULL, c->vocab, D);
-	c->pos += n;
+	c->n_head++;
 	return c->logits;
 }
 

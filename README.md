@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.16-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.16"/></a>
+  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.17-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.17"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/deps-libc%20%2B%20libm%20%2B%20pthread-ece7da?style=flat-square&labelColor=14130f" alt="deps"/>
   <img src="https://img.shields.io/badge/runtime-no%20llama.cpp%20%C2%B7%20no%20ollama-ece7da?style=flat-square&labelColor=14130f" alt="no llama.cpp / no ollama"/>
@@ -261,8 +261,12 @@ blending them, and every number above is warm, same file, same machine.
 
 ## Change Log
 
-### Latest: engine v0.0.16 (and v0.0.15 back to v0.0.10)
+### Latest: engine v0.0.17 (and v0.0.16 back to v0.0.10)
 
+- **Prompts go in about 1.5 times as fast**: 64 tokens a chunk instead of 16,
+  and the vocab matmul only on the chunk that ends a prompt. On a 4-core iMac
+  2,400 tokens take 30 s instead of 48 on hako-sho and 44 s instead of 66 on
+  Qwen3-4B, and the same replies come out.
 - **Qwen3.5 starts warm**: its system message comes back from disk, GDN state
   and all, so a new hakm skips reading it again (5,328 tokens on the 0.8B:
   29 s to read on a 4-core iMac, 0.06 s from disk), and so does an app that

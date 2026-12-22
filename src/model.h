@@ -62,6 +62,7 @@ typedef struct hakm_ctx {
 	hakm_ckpt ckpt[HAKM_CKPTS];
 
 	int max_seq, pos;            /* KV cache capacity + next write position */
+	long n_head;                 /* vocab matmuls run (one a decoded token, one a prefill) */
 	/* [n_layers][n_kv_heads][max_seq][head_dim] each: a head's positions are one
 	   contiguous run (hakm_kv_off), so a pass over it streams instead of
 	   striding past the other heads */
@@ -126,6 +127,13 @@ const float *hakm_forward(hakm_ctx *c, int token);
  * Advances pos by n; returns the last token's logits (NULL on alloc failure
  * or if nothing fits). Use for prompt prefill; decode stays token-at-a-time. */
 const float *hakm_forward_batch(hakm_ctx *c, const int *toks, int n);
+
+/* hakm_forward_batch without the lm_head, for a prefill chunk whose logits
+ * nobody reads (all but the last): run on every chunk, the vocab matmul cost
+ * a Qwen3.5-0.8B prefill an eighth of its time. c->logits stay as they were
+ * (a lone token runs as hakm_forward). Returns the tokens that went in, 0
+ * when none did. */
+int hakm_prefill_batch(hakm_ctx *c, const int *toks, int n);
 
 /* Run n tokens as one batch and return the summed negative log-likelihood of
  * toks[i+1] given toks[0..i], for i from `from` to n-2 (natural log). The

@@ -349,6 +349,28 @@ int main(void) {
 	hakm_feed(u, u->buf, 4);
 	ck(u->ctx->pos == pos, "a stop ends a prefill between chunks");
 
+	/* ── a prefill's logits: one vocab matmul, on the chunk that ends it ── */
+	{
+		enum { NT = 200 };
+		int toks[NT];
+		hakm_session *f = hakm_session_open(path, 256), *f2 = hakm_session_open(path, 256);
+		int V = f->ctx->vocab;
+		for (int i = 0; i < NT; i++) toks[i] = (i * 7 + 3) % V;
+		long h0 = f->ctx->n_head;
+		const float *lg = hakm_feed(f, toks, NT);
+		ck(lg && f->ctx->pos == NT && f->ctx->n_head - h0 == 1, "a 200-token prefill runs the vocab matmul once, not once a chunk");
+		const float *l2 = hakm_forward_batch(f2->ctx, toks, NT);
+		ck(lg && l2 && !memcmp(lg, l2, (size_t)V * sizeof(float)), "with the logits one batch of all 200 gives, bit for bit");
+		hakm_session_close(f2);
+		hakm_session_close(f);
+		f = hakm_session_open(path, 150);
+		h0 = f->ctx->n_head;
+		lg = hakm_feed(f, toks, NT);
+		ck(lg && f->ctx->max_seq < NT && f->ctx->pos == f->ctx->max_seq && f->ctx->n_head - h0 == 1,
+		   "a prefill the context cuts short ends on its logits, the one vocab matmul still");
+		hakm_session_close(f);
+	}
+
 	/* ── the disk prefix ── */
 	hakm_session_close(u);
 	u = hakm_session_open(path, 256);
