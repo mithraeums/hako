@@ -15,6 +15,17 @@
  * written, never the empty tail of max_seq, and the file is independent of
  * max_seq: it loads into any context that has room for n_prefix.
  *
+ * A model with GDN layers (Qwen3.5) has K and V for its attention layers
+ * only, and a GDN state cannot be cut back to a shorter prefix the way rows
+ * can, so its file also carries states, each with its position and the
+ * checkpoint slot it goes back in: a count (uint32), the positions and slots
+ * (int32 pairs, oldest first), then each state's conv floats and S floats.
+ * A prefix file holds the state at its end; the live file every checkpoint
+ * and the live state. A load puts the checkpoints back and lands on the
+ * latest state at or before what the request shares, as hakm_rewind would.
+ * The header says how many floats a state has (0 without GDN layers: a model
+ * without them writes the same file as before the states).
+ *
  * The key names the model (size + mtime), the KV element type, the layout
  * (n_layers, kv_dim) and an FNV-1a hash of the prefix token ids. Everything in
  * the key is ALSO in the header and re-checked on load; the tokens are stored
@@ -25,11 +36,15 @@
 
 /* Try to fill the cache with a stored prefix of toks[0..n). Returns the number
  * of positions restored (c->pos is set to it), or 0 on a miss. The caller then
- * prefills from that position. n is the split point (see kvc_prefix_len). */
+ * prefills from that position. n is the split point (see kvc_prefix_len). A
+ * model with GDN layers gets the state at n too, kept in checkpoint slot 0;
+ * on a miss the context is reset. */
 int kvc_load(hakm_ctx *c, const char *model_path, const int *toks, int n);
 
 /* Store positions [0..n) of the live cache for toks[0..n). Returns 0 on
- * success, -1 if the cache could not be written (disk is optional). */
+ * success, -1 if the cache could not be written (disk is optional). A model
+ * with GDN layers needs the state at n, a checkpoint there or the live state
+ * standing at n: without one nothing is written (-1). */
 int kvc_save(const hakm_ctx *c, const char *model_path, const int *toks, int n);
 
 /* The live conversation, for a process the OS may end between turns (an iOS
@@ -38,7 +53,10 @@ int kvc_save(const hakm_ctx *c, const char *model_path, const int *toks, int n);
  * toks[0..n) starts with, so a conversation that went on, or went elsewhere
  * after the system message, still gets what it shares; the stored tokens are
  * checked against the header's hash. Returns the positions restored (c->pos
- * is set to it), 0 on a miss. kvc_save_live: 0 written, -1 not. */
+ * is set to it), 0 on a miss. kvc_save_live: 0 written, -1 not. A model with
+ * GDN layers restores up to the latest state kept at or before what toks
+ * shares, so it may restore less than that, and a request that parts before
+ * every kept state is a miss. */
 int kvc_load_live(hakm_ctx *c, const char *model_path, const int *toks, int n);
 int kvc_save_live(const hakm_ctx *c, const char *model_path, const int *toks, int n);
 

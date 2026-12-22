@@ -103,6 +103,15 @@ static inline size_t hakm_kv_off(const hakm_ctx *c, int l, int h) {
 	return ((size_t)l * c->n_kv_heads + h) * c->max_seq * c->head_dim;
 }
 
+/* floats in the GDN state, all layers: the conv's (g_conv) and S (g_s); a
+   checkpoint keeps the same two. 0 in a model without GDN layers */
+static inline size_t hakm_gdn_conv_floats(const hakm_ctx *c) {
+	return c->n_gdn ? (size_t)c->n_gdn * c->g_qkv * (c->g_taps - 1) : 0;
+}
+static inline size_t hakm_gdn_s_floats(const hakm_ctx *c) {
+	return c->n_gdn ? (size_t)c->n_gdn * c->g_vh * c->g_kd * c->g_vd : 0;
+}
+
 /* Build a context. max_seq caps the KV cache (context window). */
 hakm_ctx *hakm_ctx_new(const char *mlf2_path, int max_seq);
 void      hakm_ctx_free(hakm_ctx *c);

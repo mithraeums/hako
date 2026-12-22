@@ -2,6 +2,14 @@
 
 All notable changes to the hako engine (`hakm`).
 
+## [v0.0.16] - 2026-12-22
+
+### added
+- **Qwen3.5 starts warm**: the disk cache now keeps a GDN model's state beside its attention rows, so a new hakm reads its system message from disk as a Qwen3 or Qwen2.5 model does, instead of again. on the real Qwen3.5-0.8B (q4_k) a 5,328-token system message takes 29 s to read on a 4-core iMac and comes back from disk in 0.06 s, and a 60-token greedy reply after it comes out the same as a cold one. v0.0.15 kept no file for a hybrid at all
+- a GDN state cannot be cut back to a shorter prefix as rows can, so a file keeps states at the positions it can come back to, each with the checkpoint slot it goes back in: the system message's file the state where it ends, and the conversation file (`hakm_session_save`, for an app the OS ends between turns) every kept checkpoint and the live state. a load puts the checkpoints back and lands on the latest state at or before what the request shares, as a turn in the process that wrote it would have. a request that parts before every kept state is a miss, and so is a file cut short anywhere in its states, with nothing kept from the part that did read
+- a model without GDN layers writes and reads the same file as before, byte for byte, so its caches stay good across the update; the header's reserved field now says how many floats a state has, and was always 0
+- `test_kvc` (a synthetic hybrid: the files, the slots, a request parting at each kept state and before them all, a cut file) and `test_serve` (a new session restores the system message and the conversation on the tiny hybrid, and gives a cold session's reply and last logits to the bit). each fails on the code before it
+
 ## [v0.0.15] - 2026-12-21
 
 ### added

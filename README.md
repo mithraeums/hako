@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.15-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.15"/></a>
+  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.16-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.16"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/deps-libc%20%2B%20libm%20%2B%20pthread-ece7da?style=flat-square&labelColor=14130f" alt="deps"/>
   <img src="https://img.shields.io/badge/runtime-no%20llama.cpp%20%C2%B7%20no%20ollama-ece7da?style=flat-square&labelColor=14130f" alt="no llama.cpp / no ollama"/>
@@ -192,6 +192,9 @@ Flags: `-n` new-tokens · `-t` temp (0 = greedy) · `-p` top_p · `-k` top_k ·
    and serves the same wire, the same replies, in its own process. An app the
    system may close between turns calls `hakm_session_save` first, and the
    next launch picks the conversation up from disk instead of reading it again.
+   A Qwen3.5 model's GDN state cannot be cut back as a KV cache can, so it
+   goes back to states kept where the system message and the messages end,
+   in memory and on disk alike.
    `hakm --version` names the wire (`wire 1`, `HAKM_WIRE` in `src/hakm_api.h`),
    bumped only for a change an older hako would misread.
 
@@ -258,8 +261,12 @@ blending them, and every number above is warm, same file, same machine.
 
 ## Change Log
 
-### Latest: engine v0.0.15 (and v0.0.14 back to v0.0.10)
+### Latest: engine v0.0.16 (and v0.0.15 back to v0.0.10)
 
+- **Qwen3.5 starts warm**: its system message comes back from disk, GDN state
+  and all, so a new hakm skips reading it again (5,328 tokens on the 0.8B:
+  29 s to read on a 4-core iMac, 0.06 s from disk), and so does an app that
+  saved its conversation before the OS closed it.
 - **Qwen3.5 runs**: its Gated DeltaNet layers and gated attention, converted from
   Hugging Face by `tools/hf2mlf.py` and held to a pass in doubles on the real
   0.8B. Tool calls come back in its XML form, it thinks when asked, and
@@ -335,7 +342,7 @@ src/model.c        the forward pass (qwen2 / qwen3 / qwen3.5 / llama / hako, exp
 src/gpu.c          the opt-in OpenCL matmuls and training kernels (make GPU=1)
 src/bpe.c          byte-level BPE (encode + decode)
 src/sample.c       temp / top-k / top-p / greedy, repetition penalty
-src/kvcache.c      the system-prompt KV prefix on disk, with eviction
+src/kvcache.c      the system-prompt KV prefix on disk (a GDN model's state with it), with eviction
 src/models.c       hakm list / pull / rm: the model store
 src/train.c        the trainer: backward pass, AdamW, BPE training, MLF2 out
 src/iloss.c        a trainer model's loss in integers, the same to the bit on every machine

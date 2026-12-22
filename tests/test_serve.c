@@ -39,6 +39,28 @@ static FILE *scratch(void) {
 static int fails = 0;
 static void ck(int c, const char *w) { printf("  %s %s\n", c ? "ok  " : "FAIL", w); if (!c) fails++; }
 
+/* the .live.kvc file of the model file at mpath (one per model), by the model
+   size its header carries at byte 24 */
+static void live_of(const char *mpath, char *out, size_t cap) {
+	char kd[600];
+	struct stat ms;
+	out[0] = 0;
+	snprintf(kd, sizeof kd, "%s/cache/kv", home);
+	DIR *d = stat(mpath, &ms) == 0 ? opendir(kd) : NULL;
+	for (struct dirent *de; d && (de = readdir(d)) != NULL; ) {
+		size_t l = strlen(de->d_name);
+		char p[1300];
+		unsigned long long sz = 0;
+		if (l <= 9 || strcmp(de->d_name + l - 9, ".live.kvc")) continue;
+		snprintf(p, sizeof p, "%s/%s", kd, de->d_name);
+		FILE *f = fopen(p, "rb");
+		if (f && fseek(f, 24, SEEK_SET) == 0 && fread(&sz, sizeof sz, 1, f) == 1 && sz == (unsigned long long)ms.st_size)
+			snprintf(out, cap, "%s", p);
+		if (f) fclose(f);
+	}
+	if (d) closedir(d);
+}
+
 /* a hybrid model in Qwen3.5's shape (three GDN layers, then attention with
    its gate and rope on part of the head), random weights, the trainer's
    tokenizer with <think> and </think> after its tokens, user-defined as
@@ -443,18 +465,35 @@ int main(void) {
 		float *wl = malloc(hb);
 		hakm_msg h1[] = { { "system", SYS }, { "user", U1 } }, h2[] = { { "system", SYS }, { "user", U2 } };
 		g = chat(hw, h1, 2, &p);
+		char w1[4096]; size_t w1n = g_gn;   /* the first turn on the hybrid is cold: nothing of it is on disk */
+		float *l1 = malloc(hb);
+		memcpy(w1, g_got, w1n); memcpy(l1, hw->ctx->logits, hb);
 		int n1 = hw->last.n, se = hw->last.sys_end, e1 = hw->last.head, at = 0, to = 0, tc = 0;
 		for (int k = 0; k < HAKM_CKPTS; k++) at |= hw->ctx->ckpt[k].pos == e1;
 		for (int i = e1; i < n1; i++) { to += hw->buf[i] == hw->think_open; tc += hw->buf[i] == hw->think_close; }
 		ck(hw->think_open >= 0 && to == 1 && tc == 1 && hw->buf[n1 - 1] != hw->think_close,
 		   "its prompt ends in an empty think block after the assistant header");
 		ck(g > 0 && se > 0 && hw->ctx->ckpt[0].pos == se && at, "a turn keeps the GDN state at the system message's end and where the messages end");
-		ck(hw->last.kvc == 0 && hw->last.live == 0, "and takes nothing from the disk cache, which has no GDN state");
+		struct stat hs;
+		int hfiles = stat(hpath, &hs) == 0 ? kvc_for_model((unsigned long long)hs.st_size, (unsigned long long)hs.st_mtime, 0) : -1;
+		ck(hw->last.kvc == 0 && hw->last.live == 0 && hfiles == 1,
+		   "nothing on disk the first time; after it, the system message and its GDN state are");
+		/* a new process: the system message from disk, its GDN state with it */
+		hakm_session *hd = hakm_session_open(hpath, 256);
+		g = hd ? chat(hd, h1, 2, &p) : -1;
+		ck(g > 0 && hd->last.kvc == se && hd->last.cached == se && hd->ctx->ckpt[0].pos == se,
+		   "a new session restores the system message and its GDN state from disk, slot 0 kept again");
+		ck(g_gn == w1n && !memcmp(g_got, w1, w1n) && hd && !memcmp(hd->ctx->logits, l1, hb),
+		   "and gives the cold reply and last logits, bit for bit");
+		hakm_session_close(hd);
+		free(l1);
 		g = chat(hw, conv, 4, &p);
 		ck(hw->last.cached == e1, "the next turn goes back to where the first request's messages end, not to the system message");
 		wn = g_gn; memcpy(warm, g_got, wn); memcpy(wl, hw->ctx->logits, hb);
+		setenv("HAKM_KV_CACHE", "0", 1);   /* the cold sessions take nothing from the disk either */
 		hakm_session *hc = hakm_session_open(hpath, 256);
 		g = hc ? chat(hc, conv, 4, &p) : -1;
+		setenv("HAKM_KV_CACHE", "1", 1);
 		ck(g > 0 && g_gn == wn && !memcmp(g_got, warm, wn) && !memcmp(hc->ctx->logits, wl, hb),
 		   "and gives a cold session's reply and last logits, bit for bit");
 		hakm_session_close(hc);
@@ -465,11 +504,35 @@ int main(void) {
 		g = chat(hw, h2, 2, &p);
 		ck(hw->last.cached == se, "another chat goes back to the system message's checkpoint");
 		wn = g_gn; memcpy(warm, g_got, wn); memcpy(wl, hw->ctx->logits, hb);
+		setenv("HAKM_KV_CACHE", "0", 1);
 		hc = hakm_session_open(hpath, 256);
 		g = hc ? chat(hc, h2, 2, &p) : -1;
+		setenv("HAKM_KV_CACHE", "1", 1);
 		ck(g > 0 && g_gn == wn && !memcmp(g_got, warm, wn) && !memcmp(hc->ctx->logits, wl, hb),
 		   "and gives that chat's cold reply and logits");
 		hakm_session_close(hc);
+		/* the conversation kept for the next process (an app the OS ended): a
+		   hybrid's file carries its GDN states, and the request again goes back
+		   to the one kept where its messages end */
+		int eh = hw->last.head;
+		ck(hakm_session_save(hw) == 0, "a hybrid's conversation is saved, its GDN states with it");
+		hakm_session *hv = hakm_session_open(hpath, 256);
+		g = hv ? chat(hv, h2, 2, &p) : -1;
+		ck(g > 0 && hv->last.live == eh && hv->last.cached == eh && hv->last.kvc == 0,
+		   "a new session restores it up to the state kept where the messages end");
+		ck(g_gn == wn && !memcmp(g_got, warm, wn) && hv && !memcmp(hv->ctx->logits, wl, hb),
+		   "and gives the cold reply and last logits, bit for bit");
+		hakm_session_close(hv);
+		char hl[1300];
+		live_of(hpath, hl, sizeof hl);
+		struct stat ls;
+		int cut = hl[0] && stat(hl, &ls) == 0 && truncate(hl, ls.st_size - 7) == 0;
+		hv = hakm_session_open(hpath, 256);
+		g = hv ? chat(hv, h2, 2, &p) : -1;
+		ck(cut && g > 0 && hv->last.live == 0 && hv->last.kvc == se,
+		   "its file cut short inside a state: a miss, and the system message comes from its own file");
+		ck(g_gn == wn && !memcmp(g_got, warm, wn) && hv && !memcmp(hv->ctx->logits, wl, hb), "and the reply is still right");
+		hakm_session_close(hv);
 		/* think=1: left to itself Qwen3.5 closes the block at once (its
 		   template opens <think> to think), so the prompt opens it, and the
 		   reply starts with it as a qwen3 reply that opens its own does */
@@ -515,6 +578,8 @@ int main(void) {
 		free(wl);
 		hakm_session_close(hw);
 	}
+	struct stat hst;
+	if (stat(hpath, &hst) == 0) kvc_for_model((unsigned long long)hst.st_size, (unsigned long long)hst.st_mtime, 1);
 	remove(hpath);
 
 	hakm_session_close(s); hakm_session_close(t); hakm_session_close(u);

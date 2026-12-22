@@ -128,9 +128,10 @@ $(B)/test_quantize: tests/test_quantize.c src/quantize.c src/quant.c src/loader.
 	$(CC) $(TCFLAGS) -o $@ tests/test_quantize.c src/quantize.c src/quant.c src/loader.c -lm -lpthread
 
 # On-disk KV prefix: round-trip into a synthetic context, refuse a corrupted
-# header, a truncated body and a foreign model. ASan, like test_attn.
-$(B)/test_kvc: tests/test_kvc.c src/kvcache.c $(wildcard src/*.h include/*.h) | $(B)
-	$(CC) $(TCFLAGS) -o $@ tests/test_kvc.c src/kvcache.c -lm -lpthread
+# header, a truncated body and a foreign model; a hybrid's GDN states go back
+# through model.c's checkpoints. ASan, like test_attn.
+$(B)/test_kvc: tests/test_kvc.c src/kvcache.c src/model.c src/nn.c src/quant.c src/loader.c $(wildcard src/*.h include/*.h) | $(B)
+	$(CC) $(TCFLAGS) $(ARCH) -o $@ tests/test_kvc.c src/kvcache.c src/model.c src/nn.c src/quant.c src/loader.c -lm -lpthread
 
 # Q8_0 fused dot vs float reference, per block and whole row. ASan + the real
 # SIMD path (-march=native), because the kernel is what is under test.

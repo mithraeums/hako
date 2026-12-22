@@ -71,8 +71,11 @@ void hakm_session_stop(hakm_session *s);
  * restores as much of it as its request starts with, so a host the OS ends
  * between turns (an iOS app in the background) comes back without the long
  * prefill. About 36 KB a token for a 3B model, ~150 MB at 4096, written once
- * a save. Safe from another thread: it waits for a turn in flight to end, and
- * hakm_session_stop first ends that sooner. Never call it from emit.
+ * a save. A model with GDN layers (Qwen3.5) adds its kept states, up to five
+ * (20 MB each on the 0.8B and the 2B, 53 MB on the 4B and the 9B), and comes
+ * back to the latest one its request shares. Safe from another thread: it
+ * waits for a turn in flight to end, and hakm_session_stop first ends that
+ * sooner. Never call it from emit.
  * Returns 0 when written, -1 when nothing was cached or the write failed. */
 int hakm_session_save(hakm_session *s);
 

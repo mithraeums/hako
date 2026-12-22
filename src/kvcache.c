@@ -28,8 +28,14 @@ typedef struct {
 	uint64_t model_size;
 	uint64_t model_mtime;
 	uint64_t tok_hash;      /* FNV-1a over the prefix token ids */
-	uint64_t reserved;
+	uint64_t state_floats;  /* floats in one GDN state (the conv's, then S), 0 without
+	                           GDN layers: the field was reserved and always 0, so a
+	                           file from before the states is the same file */
 } kvc_header;               /* 56 bytes */
+
+/* A GDN state a file keeps: where it stands, the checkpoint slot it goes back
+   in (-1: none, the live state only) and its floats */
+typedef struct { int32_t pos, slot; const float *conv, *s; } kvc_state;
 
 static int kvc_off = 0;
 
@@ -87,6 +93,7 @@ static int fill_header(kvc_header *h, const hakm_ctx *c, const char *model_path,
 	h->elem_size = (uint32_t)sizeof(hakm_kv_t);
 	h->n_prefix  = (uint32_t)n;
 	h->tok_hash  = fnv1a(toks, (size_t)n * sizeof(int), 1469598103934665603ull);
+	h->state_floats = (uint64_t)(hakm_gdn_conv_floats(c) + hakm_gdn_s_floats(c));
 	return 0;
 }
 
@@ -125,7 +132,8 @@ static int same_layout(const kvc_header *got, const kvc_header *want) {
 	    && got->kv_dim      == want->kv_dim
 	    && got->elem_size   == want->elem_size
 	    && got->model_size  == want->model_size
-	    && got->model_mtime == want->model_mtime;
+	    && got->model_mtime == want->model_mtime
+	    && got->state_floats == want->state_floats;
 }
 
 /* Bytes of one K (or V) block: n_layers × n_prefix × kv_dim elements.
@@ -138,12 +146,13 @@ static int block_bytes(const kvc_header *h, size_t *out) {
 	return 0;
 }
 
-/* An entry is 2 × block_bytes. sho at 2.2k tokens is 83MB (f16) / 159MB (f32,
+/* An entry is 2 × block_bytes, and a model with GDN layers adds its states
+   (Qwen3.5-0.8B: 20MB each). sho at 2.2k tokens is 83MB (f16) / 159MB (f32,
    which is what a box without F16C — iSh — gets); a 7B at a long prefix would
    be several hundred. Cap what ONE entry may cost; kvc_evict() below caps the
    directory as a whole. HAKM_KV_CACHE_MAX_MB overrides. */
-static int too_big(size_t block) {
-	uint64_t mb = (uint64_t)block * 2 / 1048576;
+static int too_big(uint64_t bytes) {
+	uint64_t mb = bytes / 1048576;
 	const char *e = getenv("HAKM_KV_CACHE_MAX_MB");
 	uint64_t cap = e ? strtoull(e, NULL, 10) : 512;
 	return cap && mb > cap;
@@ -167,11 +176,36 @@ static int read_rows(hakm_ctx *c, FILE *f, int stored, int p) {
 	return ok;
 }
 
-/* a model with GDN layers is a miss and is never written: a file holds the
-   cache of the attention layers, and the GDN states would be missing from it.
-   They join the file later (state checkpoints on disk) */
+/* A model with GDN layers: after the rows, the states the file keeps, oldest
+   first (see write_entry). A GDN state cannot step back, so the rows alone
+   are worth nothing there. Each one at or before p that was a checkpoint goes
+   back in its slot, the last one stands live, and hakm_rewind then goes back
+   to the latest at or before p, as a turn in the process that wrote the file
+   would have. Returns where that landed; 0, the context reset, on a miss or
+   on anything short or out of order. */
+static int read_states(hakm_ctx *c, FILE *f, const kvc_header *h, int p) {
+	size_t nc = hakm_gdn_conv_floats(c), nsf = hakm_gdn_s_floats(c);
+	uint32_t ns = 0;
+	int32_t t[HAKM_CKPTS + 1][2];
+	int ok = fread(&ns, sizeof ns, 1, f) == 1 && ns >= 1 && ns <= HAKM_CKPTS + 1
+	      && fread(t, sizeof t[0], ns, f) == ns;
+	for (uint32_t i = 0; ok && i < ns; i++)
+		ok = t[i][0] > 0 && (uint32_t)t[i][0] <= h->n_prefix && (i == 0 || t[i][0] > t[i - 1][0])
+		  && t[i][1] >= -1 && t[i][1] < HAKM_CKPTS;
+	hakm_reset(c);
+	for (uint32_t i = 0; ok && i < ns; i++) {
+		ok = fread(c->g_conv, sizeof(float), nc, f) == nc && fread(c->g_s, sizeof(float), nsf, f) == nsf;
+		if (ok && t[i][1] >= 0 && t[i][0] <= p) { c->pos = t[i][0]; ok = hakm_ckpt_save(c, t[i][1]) == 0; }
+	}
+	if (!ok) { hakm_reset(c); return 0; }
+	c->pos = t[ns - 1][0];
+	p = hakm_rewind(c, p);
+	if (p == 0) hakm_reset(c);
+	return p;
+}
+
 int kvc_load(hakm_ctx *c, const char *model_path, const int *toks, int n) {
-	if (!kvc_enabled() || c->n_gdn || n <= 0 || n > c->max_seq) return 0;
+	if (!kvc_enabled() || n <= 0 || n > c->max_seq) return 0;
 	char path[1200];
 	if (!kvc_path(path, sizeof(path), c, model_path, toks, n)) return 0;
 	FILE *f = fopen(path, "rb");
@@ -191,14 +225,16 @@ int kvc_load(hakm_ctx *c, const char *model_path, const int *toks, int n) {
 	          && memcmp(stored, toks, (size_t)n * sizeof(int)) == 0;
 	free(stored);
 	ok = ok && read_rows(c, f, n, n);
+	int at = n;
+	if (ok && c->n_gdn) ok = (at = read_states(c, f, &got, n)) > 0;
 	fclose(f);
-	if (!ok) { c->pos = 0; return 0; }
-	c->pos = n;
-	return n;
+	if (!ok) { hakm_reset(c); return 0; }
+	c->pos = at;
+	return at;
 }
 
 int kvc_load_live(hakm_ctx *c, const char *model_path, const int *toks, int n) {
-	if (!kvc_enabled() || c->n_gdn || n <= 0) return 0;
+	if (!kvc_enabled() || n <= 0) return 0;
 	char path[1200];
 	kvc_header want, got;
 	if (fill_header(&want, c, model_path, toks, n) != 0 || !entry_path(path, sizeof(path), &want, 1)) return 0;
@@ -216,17 +252,22 @@ int kvc_load_live(hakm_ctx *c, const char *model_path, const int *toks, int n) {
 	while (ok && p < m && p < n && stored[p] == toks[p]) p++;
 	free(stored);
 	ok = ok && p > 0 && read_rows(c, f, m, p);
+	if (ok && c->n_gdn) ok = (p = read_states(c, f, &got, p)) > 0;
 	fclose(f);
-	if (!ok) { c->pos = 0; return 0; }
+	if (!ok) { hakm_reset(c); return 0; }
 	c->pos = p;
 	return p;
 }
 
-/* Whole file or nothing: readers only ever see the renamed result. */
-static int write_entry(const hakm_ctx *c, const char *path, const kvc_header *h, const int *toks, int n) {
+/* Whole file or nothing: readers only ever see the renamed result. A model
+   with GDN layers (ns > 0) adds its states after the rows: a count, then each
+   one's position and slot, oldest first, then each one's conv floats and S
+   floats. A model without them writes nothing more, the file it always did. */
+static int write_entry(const hakm_ctx *c, const char *path, const kvc_header *h, const int *toks, int n,
+                       const kvc_state *st, int ns) {
 	char tmp[1240];
-	size_t bb;
-	if (block_bytes(h, &bb) != 0 || too_big(bb)) return -1;
+	size_t bb, nc = hakm_gdn_conv_floats(c), nsf = hakm_gdn_s_floats(c);
+	if (block_bytes(h, &bb) != 0 || too_big((uint64_t)bb * 2 + (uint64_t)ns * h->state_floats * sizeof(float))) return -1;
 	snprintf(tmp, sizeof(tmp), "%s.%ld.tmp", path, (long)getpid());
 	FILE *f = fopen(tmp, "wb");
 	if (!f) return -1;
@@ -238,26 +279,68 @@ static int write_entry(const hakm_ctx *c, const char *path, const kvc_header *h,
 		for (int l = 0; ok && l < c->n_kv_layers; l++)
 			for (int hd = 0; ok && hd < c->n_kv_heads; hd++)
 				ok = fwrite((kv ? c->v_cache : c->k_cache) + hakm_kv_off(c, l, hd), 1, span, f) == span;
+	if (ns > 0) {
+		uint32_t cnt = (uint32_t)ns;
+		ok = ok && fwrite(&cnt, sizeof cnt, 1, f) == 1;
+		for (int i = 0; ok && i < ns; i++) {
+			int32_t t[2] = { st[i].pos, st[i].slot };
+			ok = fwrite(t, sizeof t, 1, f) == 1;
+		}
+		for (int i = 0; ok && i < ns; i++)
+			ok = fwrite(st[i].conv, sizeof(float), nc, f) == nc && fwrite(st[i].s, sizeof(float), nsf, f) == nsf;
+	}
 	ok = (fclose(f) == 0) && ok;
 	if (!ok || plat_rename(tmp, path) != 0) { unlink(tmp); return -1; }
 	kvc_evict(path);      /* keep the directory bounded; this entry is exempt */
 	return 0;
 }
 
+/* A prefix file is the system message's (hakm_api), so its one GDN state is
+   the one at n, kept in checkpoint slot 0 there and put back in slot 0 by a
+   load: a checkpoint at n, or the live state when the context stands at n.
+   Neither: nothing to write, the rows alone would be wrong. */
 int kvc_save(const hakm_ctx *c, const char *model_path, const int *toks, int n) {
-	if (!kvc_enabled() || c->n_gdn || n <= 0 || n > c->pos) return -1;
+	if (!kvc_enabled() || n <= 0 || n > c->pos) return -1;
+	kvc_state one = { n, 0, c->g_conv, c->g_s };
+	int ns = 0;
+	if (c->n_gdn) {
+		for (int k = 0; k < HAKM_CKPTS; k++)
+			if (c->ckpt[k].pos == n && c->ckpt[k].s) { one.conv = c->ckpt[k].conv; one.s = c->ckpt[k].s; ns = 1; }
+		if (!ns && c->pos == n) ns = 1;
+		if (!ns) return -1;
+	}
 	char path[1200];
 	kvc_header h;
 	if (fill_header(&h, c, model_path, toks, n) != 0 || !entry_path(path, sizeof(path), &h, 0)) return -1;
-	return write_entry(c, path, &h, toks, n);
+	return write_entry(c, path, &h, toks, n, &one, ns);
 }
 
+/* The live file keeps every checkpoint at or before n, each with its slot,
+   and the live state when the context stands at n (slot -1, unless a
+   checkpoint holds that same state): the next request may share all of the
+   conversation or only up to where its messages ended. */
 int kvc_save_live(const hakm_ctx *c, const char *model_path, const int *toks, int n) {
-	if (!kvc_enabled() || c->n_gdn || n <= 0 || n > c->pos) return -1;
+	if (!kvc_enabled() || n <= 0 || n > c->pos) return -1;
+	kvc_state st[HAKM_CKPTS + 1];
+	int ns = 0;
+	if (c->n_gdn) {
+		for (int k = 0; k < HAKM_CKPTS; k++) {
+			const hakm_ckpt *ck = &c->ckpt[k];
+			int dup = 0;
+			for (int i = 0; i < ns; i++) dup |= st[i].pos == ck->pos;
+			if (ck->pos > 0 && ck->pos <= n && ck->s && !dup) st[ns++] = (kvc_state){ ck->pos, k, ck->conv, ck->s };
+		}
+		int live = c->pos == n;
+		for (int i = 0; i < ns; i++) live &= st[i].pos != n;
+		if (live) st[ns++] = (kvc_state){ n, -1, c->g_conv, c->g_s };
+		if (!ns) return -1;
+		for (int i = 1; i < ns; i++)   /* oldest first; ns is at most five */
+			for (int j = i; j > 0 && st[j - 1].pos > st[j].pos; j--) { kvc_state x = st[j]; st[j] = st[j - 1]; st[j - 1] = x; }
+	}
 	char path[1200];
 	kvc_header h;
 	if (fill_header(&h, c, model_path, toks, n) != 0 || !entry_path(path, sizeof(path), &h, 1)) return -1;
-	return write_entry(c, path, &h, toks, n);
+	return write_entry(c, path, &h, toks, n, st, ns);
 }
 
 /* Keep the cache directory under a budget, oldest first.

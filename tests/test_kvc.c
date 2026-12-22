@@ -88,6 +88,44 @@ static void touch(const char *path, const char *body) {
 
 static long file_size(const char *p) { struct stat st; return stat(p, &st) == 0 ? (long)st.st_size : -1; }
 
+/* a hybrid: two GDN layers' states beside one attention layer, tiny widths */
+static hakm_ctx *hy_new(int max_seq) {
+	hakm_ctx *c = ctx_new(1, 8, max_seq);
+	c->n_gdn = 2; c->g_kh = 1; c->g_vh = 2; c->g_kd = 3; c->g_vd = 3; c->g_taps = 4; c->g_qkv = 2 * 1 * 3 + 2 * 3;
+	c->g_conv = calloc(hakm_gdn_conv_floats(c) + 1, sizeof(float));
+	c->g_s = calloc(hakm_gdn_s_floats(c), sizeof(float));
+	for (int k = 0; k < HAKM_CKPTS; k++) c->ckpt[k].pos = -1;
+	return c;
+}
+static void hy_free(hakm_ctx *c) {
+	for (int k = 0; k < HAKM_CKPTS; k++) { free(c->ckpt[k].conv); free(c->ckpt[k].s); }
+	free(c->g_conv); free(c->g_s); ctx_free(c);
+}
+/* the state a seed stands for, and whether a state (live, or a slot's) is it */
+static float st_val(int seed, size_t i, int s) { return s ? -1000.0f * seed - 0.25f * (float)i : 1000.0f * seed + 0.5f * (float)i; }
+static void st_fill(hakm_ctx *c, int seed) {
+	for (size_t i = 0; i < hakm_gdn_conv_floats(c); i++) c->g_conv[i] = st_val(seed, i, 0);
+	for (size_t i = 0; i < hakm_gdn_s_floats(c); i++) c->g_s[i] = st_val(seed, i, 1);
+}
+static int st_is(const hakm_ctx *c, const float *conv, const float *s, int seed) {
+	if (!conv || !s) return 0;
+	for (size_t i = 0; i < hakm_gdn_conv_floats(c); i++) if (conv[i] != st_val(seed, i, 0)) return 0;
+	for (size_t i = 0; i < hakm_gdn_s_floats(c); i++) if (s[i] != st_val(seed, i, 1)) return 0;
+	return 1;
+}
+static int kept(const hakm_ctx *c) { int n = 0; for (int k = 0; k < HAKM_CKPTS; k++) n += c->ckpt[k].pos > 0; return n; }
+static void live_path(const char *home, char *out, size_t cap) {
+	char kd[400];
+	snprintf(kd, sizeof kd, "%s/cache/kv", home);
+	out[0] = 0;
+	DIR *d = opendir(kd);
+	for (struct dirent *e; d && (e = readdir(d)); ) {
+		size_t l = strlen(e->d_name);
+		if (l > 9 && !strcmp(e->d_name + l - 9, ".live.kvc")) snprintf(out, cap, "%s/%s", kd, e->d_name);
+	}
+	if (d) closedir(d);
+}
+
 int main(void) {
 	char home[256];
 	char name[64];
@@ -228,6 +266,65 @@ int main(void) {
 		kvc_evict(p2);
 		CK(file_size(p2) > 0, "the keep path is never evicted");
 		unsetenv("HAKM_KV_DIR_MAX_MB");
+	}
+
+	/* --- a hybrid (Qwen3.5): a GDN state cannot step back, so a file is
+	   worth something only with the states it can go back to --- */
+	printf("hybrid\n");
+	{
+		const int HN = 24;
+		hakm_ctx *h = hy_new(64);
+		fill(h, HN, 5);
+		/* states kept at 8 (slot 0, the system message's) and 16 (slot 2); the live one at 24 */
+		st_fill(h, 1); h->pos = 8;  hakm_ckpt_save(h, 0);
+		st_fill(h, 2); h->pos = 16; hakm_ckpt_save(h, 2);
+		st_fill(h, 3); h->pos = HN;
+		CK(kvc_save(h, model, toks, 12) == -1, "a hybrid's prefix with no state at its end is not written: the rows alone would be wrong");
+		CK(kvc_save(h, model, toks, 8) == 0, "a hybrid's prefix at a kept state is written");
+		char hp[1200];
+		kvc_path(hp, sizeof hp, h, model, toks, 8);
+		long sb = (long)(hakm_gdn_conv_floats(h) + hakm_gdn_s_floats(h)) * (long)sizeof(float);
+		CK(file_size(hp) == 56 + 8 * 4 + 2L * 8 * 8 * (long)sizeof(hakm_kv_t) + 4 + 8 + sb,
+		   "its file: the rows, then a count, a position and slot, and the state");
+		hakm_ctx *g = hy_new(64);
+		CK(kvc_load(g, model, toks, 8) == 8 && g->pos == 8, "it loads into a new context, which stands at its end");
+		CK(same_prefix(h, g, 8) && st_is(g, g->g_conv, g->g_s, 1) && g->ckpt[0].pos == 8 &&
+		   st_is(g, g->ckpt[0].conv, g->ckpt[0].s, 1) && kept(g) == 1,
+		   "the rows, the live state and checkpoint slot 0 hold what was kept, bit for bit");
+		hakm_ctx *flat = ctx_new(1, 8, 64);
+		CK(kvc_load(flat, model, toks, 8) == 0 && flat->pos == 0, "a model without GDN layers misses a hybrid's file");
+		ctx_free(flat);
+
+		CK(kvc_save_live(h, model, toks, HN) == 0, "a hybrid's conversation is written");
+		char lp[1300];
+		live_path(home, lp, sizeof lp);
+		CK(file_size(lp) == 56 + HN * 4 + 2L * HN * 8 * (long)sizeof(hakm_kv_t) + 4 + 3 * 8 + 3 * sb,
+		   "with its three states: both checkpoints and the live one");
+		hakm_reset(g);
+		CK(kvc_load_live(g, model, toks, HN) == HN && st_is(g, g->g_conv, g->g_s, 3) && g->ckpt[0].pos == 8 &&
+		   g->ckpt[2].pos == 16 && st_is(g, g->ckpt[2].conv, g->ckpt[2].s, 2) && kept(g) == 2,
+		   "all of it shared: the live state, and each checkpoint back in its slot");
+		int t2[40];
+		memcpy(t2, toks, sizeof t2);
+		t2[20] ^= 1;
+		hakm_reset(g);
+		CK(kvc_load_live(g, model, t2, HN) == 16 && g->pos == 16 && st_is(g, g->g_conv, g->g_s, 2) &&
+		   same_prefix(h, g, 16) && kept(g) == 2, "a request that parts at 20 lands on the state kept at 16, its rows with it");
+		t2[5] ^= 1;
+		hakm_reset(g);
+		CK(kvc_load_live(g, model, t2, HN) == 0 && g->pos == 0 && kept(g) == 0,
+		   "one that parts at 5, before every kept state: a miss, nothing kept from the file");
+		long lsz = file_size(lp);
+		CK(truncate(lp, lsz - 7) == 0, "the live file cut 7 bytes short, inside its last state");
+		hakm_reset(g);
+		CK(kvc_load_live(g, model, toks, HN) == 0 && g->pos == 0 && kept(g) == 0,
+		   "a miss, and no checkpoint from the part that did read");
+		/* the live state stands at 24, not 20: the checkpoints at or before 20 are written */
+		CK(kvc_save_live(h, model, toks, 20) == 0 && file_size(lp) == 56 + 20 * 4 + 2L * 20 * 8 * (long)sizeof(hakm_kv_t) + 4 + 2 * 8 + 2 * sb,
+		   "a conversation saved short of the live state keeps only its checkpoints");
+		hakm_reset(g);
+		CK(kvc_load_live(g, model, toks, 20) == 16 && st_is(g, g->g_conv, g->g_s, 2), "and loads back to the one at 16");
+		hy_free(g); hy_free(h);
 	}
 
 	ctx_free(a); ctx_free(b);

@@ -200,8 +200,8 @@ hakm_ctx *hakm_ctx_new(const char *path, int max_seq) {
 	c->att_scores = calloc((size_t)hakm_nthreads() * att_dscratch(c), sizeof(float));
 	if (h->flags & MLF2_FLAG_ATTN_GATE) c->qgate = calloc(Q, sizeof(float));
 	if (c->n_gdn) {
-		c->g_conv = calloc((size_t)c->n_gdn * c->g_qkv * (c->g_taps - 1) + 1, sizeof(float));
-		c->g_s    = calloc((size_t)c->n_gdn * c->g_vh * c->g_kd * c->g_vd, sizeof(float));
+		c->g_conv = calloc(hakm_gdn_conv_floats(c) + 1, sizeof(float));
+		c->g_s    = calloc(hakm_gdn_s_floats(c), sizeof(float));
 	}
 	if (!c->xb || !c->xn || !c->q || !c->k || !c->v || !c->att_out ||
 	    !c->gate_buf || !c->up_buf || !c->deq ||
@@ -238,13 +238,10 @@ void hakm_reset(hakm_ctx *c) {
 	for (int k = 0; k < HAKM_CKPTS; k++) c->ckpt[k].pos = -1;
 }
 
-static size_t gdn_conv_floats(const hakm_ctx *c) { return (size_t)c->n_gdn * c->g_qkv * (c->g_taps - 1); }
-static size_t gdn_s_floats(const hakm_ctx *c) { return (size_t)c->n_gdn * c->g_vh * c->g_kd * c->g_vd; }
-
 static void gdn_zero(hakm_ctx *c) {
 	if (!c->n_gdn) return;
-	memset(c->g_conv, 0, gdn_conv_floats(c) * sizeof(float));
-	memset(c->g_s, 0, gdn_s_floats(c) * sizeof(float));
+	memset(c->g_conv, 0, hakm_gdn_conv_floats(c) * sizeof(float));
+	memset(c->g_s, 0, hakm_gdn_s_floats(c) * sizeof(float));
 }
 
 int hakm_ckpt_save(hakm_ctx *c, int k) {
@@ -252,12 +249,12 @@ int hakm_ckpt_save(hakm_ctx *c, int k) {
 	if (k < 0 || k >= HAKM_CKPTS) return -1;
 	hakm_ckpt *ck = &c->ckpt[k];
 	if (!ck->s) {
-		ck->conv = malloc((gdn_conv_floats(c) + 1) * sizeof(float));
-		ck->s = malloc(gdn_s_floats(c) * sizeof(float));
+		ck->conv = malloc((hakm_gdn_conv_floats(c) + 1) * sizeof(float));
+		ck->s = malloc(hakm_gdn_s_floats(c) * sizeof(float));
 		if (!ck->conv || !ck->s) { free(ck->conv); free(ck->s); ck->conv = ck->s = NULL; ck->pos = -1; return -1; }
 	}
-	memcpy(ck->conv, c->g_conv, gdn_conv_floats(c) * sizeof(float));
-	memcpy(ck->s, c->g_s, gdn_s_floats(c) * sizeof(float));
+	memcpy(ck->conv, c->g_conv, hakm_gdn_conv_floats(c) * sizeof(float));
+	memcpy(ck->s, c->g_s, hakm_gdn_s_floats(c) * sizeof(float));
 	ck->pos = c->pos;
 	return 0;
 }
@@ -274,8 +271,8 @@ int hakm_rewind(hakm_ctx *c, int p) {
 		else if (c->ckpt[k].pos > 0 && (best < 0 || c->ckpt[k].pos > c->ckpt[best].pos)) best = k;
 	}
 	if (best < 0) { gdn_zero(c); c->pos = 0; return 0; }
-	memcpy(c->g_conv, c->ckpt[best].conv, gdn_conv_floats(c) * sizeof(float));
-	memcpy(c->g_s, c->ckpt[best].s, gdn_s_floats(c) * sizeof(float));
+	memcpy(c->g_conv, c->ckpt[best].conv, hakm_gdn_conv_floats(c) * sizeof(float));
+	memcpy(c->g_s, c->ckpt[best].s, hakm_gdn_s_floats(c) * sizeof(float));
 	c->pos = c->ckpt[best].pos;
 	return c->pos;
 }
