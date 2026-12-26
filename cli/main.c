@@ -161,7 +161,7 @@ static void run_oneshot(hakm_session *s, sampler *sp,
 }
 
 #ifndef HAKM_VERSION
-#define HAKM_VERSION "0.0.17"
+#define HAKM_VERSION "0.0.18"
 #endif
 
 /* the x86-64-v3 builds check first, and say so on an older CPU rather than
@@ -179,6 +179,25 @@ static int cpu_avx2_fma(void) {
 	return (b >> 5) & 1;                                       /* AVX2 */
 }
 #endif
+
+/* A prompt that does not fit the context ends the run with an error that says
+   so. Dropped, the model answered an empty turn as if all went well (0.0.17 and
+   before, run by hand); the serve wire already answers an E frame. The count is
+   the whole turn's, rendered again without the cap: a token is at least a byte,
+   and composing makes at most 3 bytes of one. 1, for main's exit */
+static int over_ctx(const hakm_session *s, const char *sys, const char *prompt,
+                    int raw, int think, int max_seq) {
+	size_t cap = 3 * (strlen(prompt) + (sys ? strlen(sys) : 0)) + 128;
+	int *ids = malloc(cap * sizeof(int)), n = 0, ok = ids != NULL;
+	if (ok && raw) ok = !hakm_push_text(s->tok, prompt, ids, &n, (int)cap);
+	else if (ok) ok = !(sys && hakm_chatml_turn(s, "system", sys, 0, think, ids, &n, (int)cap)) &&
+	                  !hakm_chatml_turn(s, "user", prompt, 0, think, ids, &n, (int)cap) &&
+	                  !hakm_chatml_turn(s, "assistant", NULL, 1, think, ids, &n, (int)cap);
+	if (ok) fprintf(stderr, "hakm: the prompt takes %d tokens, over the context of %d: raise --ctx or shorten it\n", n, max_seq);
+	else fprintf(stderr, "hakm: the prompt is over the context of %d tokens: raise --ctx or shorten it\n", max_seq);
+	free(ids);
+	return 1;
+}
 
 int main(int argc, char **argv) {
 	plat_init();
@@ -310,12 +329,12 @@ int main(int argc, char **argv) {
 
 	if (ppl) { int rc = run_ppl(c, tk, ppl, max_seq, chunks); hakm_session_close(s); return rc; }
 
-	int *buf = malloc(max_seq * sizeof(int));
+	int *buf = malloc(max_seq * sizeof(int)), rc = 0;
 
 	/* ── raw completion ── */
 	if (raw && prompt[0]) {
 		int n = 0;
-		if (hakm_push_text(tk, prompt, buf, &n, max_seq)) { fprintf(stderr, "encode failed\n"); return 1; }
+		if (hakm_push_text(tk, prompt, buf, &n, max_seq)) { rc = over_ctx(s, NULL, prompt, 1, think, max_seq); goto done; }
 		fputs(prompt, stdout); fflush(stdout);
 		run_oneshot(s, &sp, buf, n, n_new);
 		goto done;
@@ -396,12 +415,14 @@ int main(int argc, char **argv) {
 
 			if (hakm_chatml_turn(s, role, content, 0, think, buf, &n, max_seq)) overflow = 1;
 			free(content);
-			if (overflow) break;   /* ran past ctx — generate from what fit */
+			/* past the context it is an error, as on the serve wire: what fit is
+			   the conversation's start, and a reply to it answers an older turn */
+			if (overflow) break;
 		}
-		if (hakm_chatml_turn(s, "assistant", NULL, 1, think, buf, &n, max_seq)) {
-			fprintf(stderr, "hakm: prompt over ctx budget\n"); goto done;
+		if (overflow || hakm_chatml_turn(s, "assistant", NULL, 1, think, buf, &n, max_seq)) {
+			fprintf(stderr, "hakm: the conversation is over the context of %d tokens: raise --ctx or trim it\n", max_seq);
+			rc = 1; goto done;
 		}
-		if (overflow) fprintf(stderr, "hakm: conversation truncated to ctx %d\n", max_seq);
 
 		run_oneshot(s, &sp, buf, n, n_new);
 		goto done;
@@ -410,9 +431,11 @@ int main(int argc, char **argv) {
 	/* ── single-shot chat ── */
 	if (prompt[0]) {
 		int n = 0;
-		if (sys) hakm_chatml_turn(s, "system", sys, 0, think, buf, &n, max_seq);
-		hakm_chatml_turn(s, "user", prompt, 0, think, buf, &n, max_seq);
-		hakm_chatml_turn(s, "assistant", NULL, 1, think, buf, &n, max_seq);
+		if ((sys && hakm_chatml_turn(s, "system", sys, 0, think, buf, &n, max_seq)) ||
+		    hakm_chatml_turn(s, "user", prompt, 0, think, buf, &n, max_seq) ||
+		    hakm_chatml_turn(s, "assistant", NULL, 1, think, buf, &n, max_seq)) {
+			rc = over_ctx(s, sys, prompt, 0, think, max_seq); goto done;
+		}
 		run_oneshot(s, &sp, buf, n, n_new);
 		goto done;
 	}
@@ -442,5 +465,5 @@ int main(int argc, char **argv) {
 done:
 	free(buf);
 	hakm_session_close(s);
-	return 0;
+	return rc;
 }

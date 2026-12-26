@@ -88,7 +88,7 @@ $(LIBA): $(EMBED_OBJ)
 # Test binaries build into build/, out of the way of the source. `make test_attn`
 # and friends still work: each name is an alias for build/<name>.
 B := build
-TESTS := test_attn test_arch test_train test_iloss test_quantize test_kvc test_q8 test_load test_sample test_serve test_threads test_quant test_kdot test_api
+TESTS := test_attn test_arch test_train test_iloss test_quantize test_kvc test_q8 test_load test_tok test_sample test_serve test_threads test_quant test_kdot test_api
 TCFLAGS = -O1 -g -std=c11 -D_DEFAULT_SOURCE -Wall -Wextra -pthread $(SAN) $(PLAT_CFLAGS)
 
 $(B):
@@ -153,6 +153,12 @@ $(B)/test_q8: tests/test_q8.c src/quant.c $(wildcard src/*.h include/*.h) | $(B)
 $(B)/test_load: tests/test_load.c src/loader.c src/bpe.c $(wildcard src/*.h include/*.h) | $(B)
 	$(CC) $(TCFLAGS) -o $@ tests/test_load.c src/loader.c src/bpe.c -lm -lpthread
 
+# Text into pieces as Hugging Face cuts it under each Qwen rule (its rows
+# written from tokenizers 0.21), the tags in text, no byte lost, the
+# trainer's own cut kept. ASan.
+$(B)/test_tok: tests/test_tok.c src/loader.c src/bpe.c $(wildcard src/*.h include/*.h) | $(B)
+	$(CC) $(TCFLAGS) -o $@ tests/test_tok.c src/loader.c src/bpe.c -lm -lpthread
+
 # Need real weights, so not part of `make test`:
 # dequant a tensor for tests/q_ref.py to check bit-exact
 $(B)/test_quant: tests/test_quant.c src/loader.c src/quant.c | $(B)
@@ -183,9 +189,9 @@ SAN := $(shell printf 'int main(void){return 0;}\n' | $(CC) -fsanitize=address,u
 # The ASan gates, one command. Built as files, RUN every time: with the run
 # inside the build rule, a second `make test` said "nothing to be done" and
 # tested nothing.
-test: $(B)/test_attn $(B)/test_arch $(B)/test_gdn $(B)/test_train $(B)/test_iloss $(B)/test_quantize $(B)/test_kvc $(B)/test_q8 $(B)/test_load $(B)/test_sample $(B)/test_serve $(B)/test_threads werror-check wire-check
+test: $(B)/test_attn $(B)/test_arch $(B)/test_gdn $(B)/test_train $(B)/test_iloss $(B)/test_quantize $(B)/test_kvc $(B)/test_q8 $(B)/test_load $(B)/test_tok $(B)/test_sample $(B)/test_serve $(B)/test_threads $(B)/hakm-wire werror-check wire-check
 	@[ -n "$(SAN)" ] || echo "test: this compiler has no ASan/UBSan — running the tests without them"
-	@$(B)/test_attn && HAKM_THREADS=6 $(B)/test_attn && $(B)/test_arch && $(B)/test_gdn && HAKM_THREADS=3 $(B)/test_gdn && $(B)/test_train && $(B)/test_iloss && $(B)/test_quantize && $(B)/test_kvc && $(B)/test_q8 && $(B)/test_load && $(B)/test_sample && $(B)/test_serve
+	@$(B)/test_attn && HAKM_THREADS=6 $(B)/test_attn && $(B)/test_arch && $(B)/test_gdn && HAKM_THREADS=3 $(B)/test_gdn && $(B)/test_train && $(B)/test_iloss && $(B)/test_quantize && $(B)/test_kvc && $(B)/test_q8 && $(B)/test_load && $(B)/test_tok && $(B)/test_sample && HAKM_BIN=$(B)/hakm-wire $(B)/test_serve
 	@d=$$(HAKM_THREADS=1 $(B)/test_threads) && for t in 2 3 4 6; do [ "$$(HAKM_THREADS=$$t $(B)/test_threads)" = "$$d" ] || \
 		{ echo "test_threads: $$t threads give other bits than 1"; exit 1; }; done && \
 	echo "test_threads: a matmul gives the same bits at 1, 2, 3, 4 and 6 threads"
@@ -227,7 +233,7 @@ werror-check:
 
 clean:
 	rm -rf hakm hakm-train $(B) $(LIBA) libhakm-ios.a $(EMBED_OBJ) $(OBJ)
-	rm -rf test_quant test_kdot test_api test_kvc test_attn test_arch test_iloss test_quantize test_q8 test_load test_sample test_serve *.dSYM
+	rm -rf test_quant test_kdot test_api test_kvc test_attn test_arch test_iloss test_quantize test_q8 test_load test_tok test_sample test_serve *.dSYM
 
 # The NEON paths, compiled for arm64 with warnings as errors. x86 builds never see that
 # code, and v0.0.4's first tag failed on both ARM builders for a missing include.

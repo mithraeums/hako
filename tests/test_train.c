@@ -442,6 +442,7 @@ int main(void) {
 	ck(tok_blob_len(blob, blen) == blen, "blob length reads back from its own counts");
 	hakm_model fm = {0};
 	fm.tok = blob; fm.map = blob; fm.map_size = blen; fm.h.eos_id = eos;
+	fm.h.arch = MLF2_ARCH_HAKO;   /* a trainer-made tokenizer, cut as the trainer cut it */
 	hakm_tok *tk = tok_new(&fm);
 	ck(tk != NULL, "the engine loads the blob");
 	int *ids = malloc(tlen * sizeof(int));

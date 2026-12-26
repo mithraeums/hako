@@ -413,9 +413,20 @@ static inline void cpu_relax(void) {
 
 /* one step of a wait that spins POOL_SPIN_US at most: a pause, and every 64th
    step a look at the clock instead (the first sets the deadline). 0 once the
-   time is up */
+   time is up. A wasm build has no pause, and its clock is a call out to the
+   host, which in WebKit leaves garbage the thread keeps until it ends:
+   Spelaeum's tab on four threads grew from 0.6 GB to 3.3 over a job. There a
+   wait looks every 32768th step, some 80 us apart on the i3 in V8, some two
+   hundred times fewer reads, and so spins about 330 us before it sleeps. A
+   wait that never looked (a count of 2^16 or 2^20 steps, with or without a
+   sched_yield) left Spelaeum's page in V8 1.5x slower, for no reason found */
+#ifdef __wasm__
+#define SPIN_LOOK 32767
+#else
+#define SPIN_LOOK 63
+#endif
 static inline int spin_step(int *spins, double *until) {
-	if (++*spins & 63) { cpu_relax(); return 1; }
+	if (++*spins & SPIN_LOOK) { cpu_relax(); return 1; }
 	double now = plat_mono();
 	if (*until == 0) *until = now + POOL_SPIN_US * 1e-6;
 	return now < *until;

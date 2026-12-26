@@ -1772,6 +1772,7 @@ char *tr_slurp(const char *path, size_t *len) {
 int *tr_encode(const void *blob, size_t blen, int eos, char *text, size_t len, int64_t *n) {
 	hakm_model fm = {0};
 	fm.tok = blob; fm.map = (void *)blob; fm.map_size = blen; fm.h.eos_id = (uint32_t)eos;
+	fm.h.arch = MLF2_ARCH_HAKO;   /* the trainer cuts text its own way (bpe.h) */
 	hakm_tok *tk = tok_new(&fm);
 	size_t cap = len / 2 + 1024, got = 0;
 	int *ids = tk ? malloc(cap * sizeof(int)) : NULL, ok = ids != NULL;

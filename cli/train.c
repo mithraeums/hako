@@ -201,6 +201,7 @@ int main(int argc, char **argv) {
 	if (!vtext) { /* bytes of the held-out tail, for bits per byte */
 		hakm_model fm = {0};
 		fm.tok = blob; fm.map = blob; fm.map_size = blen; fm.h.eos_id = (uint32_t)eos;
+		fm.h.arch = MLF2_ARCH_HAKO;
 		hakm_tok *tk = tok_new(&fm);
 		char buf[256];
 		for (int64_t i = 0; tk && i < nval; i++) vbytes += (size_t)tok_decode_id(tk, vids[i], buf, sizeof buf);

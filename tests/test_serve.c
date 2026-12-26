@@ -10,7 +10,9 @@
    (an iOS app the OS ends in the background): a new session restores as much
    as its request shares, and a damaged file is a miss. hakm_session_warm
    reads the weights back in from another thread mid-turn and changes no bit
-   of the turn. ASan. */
+   of the turn. hakm by itself (HAKM_BIN, the build make test makes) ends a
+   prompt over the context with an error that says so, on every path but the
+   wire, which answers E. ASan. */
 #include "../src/session.h"
 #include "../src/kvcache.h"
 #include "../src/train.h"
@@ -603,6 +605,49 @@ int main(void) {
 	struct stat hst;
 	if (stat(hpath, &hst) == 0) kvc_for_model((unsigned long long)hst.st_size, (unsigned long long)hst.st_mtime, 1);
 	remove(hpath);
+
+	/* ── hakm by itself (HAKM_BIN: make test's own build of it): a prompt over
+	   the context ends in an error that says so, on every path that is not the
+	   wire. In 0.0.17 and before a chat prompt was dropped whole and the model
+	   answered an empty turn, exit 0 (found using it by hand, 12-24); a raw one
+	   said "encode failed", and a conversation on stdin got a reply to its
+	   first turns ── */
+	const char *bin = getenv("HAKM_BIN");
+	if (bin && *bin) {
+		char big[600], cmd[2600], ep[600], op[600], ip[600];
+		memset(big, 0, sizeof big);
+		for (int i = 0; i < 560; i += 2) memcpy(big + i, "x ", 2);   /* some 280 tokens, a context of 64 */
+		snprintf(ep, sizeof ep, "%s/cli.err", home); snprintf(op, sizeof op, "%s/cli.out", home); snprintf(ip, sizeof ip, "%s/cli.in", home);
+		FILE *fi = fopen(ip, "wb");
+		if (fi) { fprintf(fi, "1\nuser\n%zu\n%s", strlen(big), big); fclose(fi); }
+		const struct { const char *flags, *what; } how[] = {
+			{ "", "a prompt over the context ends in an error that says so" },
+			{ "--sys \"answer in one word\" ", "with a system message too" },
+			{ "--raw ", "and as a raw completion" },
+			{ "--chat-stdin ", "a conversation over it on stdin too, not a reply to what fit" },
+		};
+		for (size_t k = 0; k < sizeof how / sizeof how[0]; k++) {
+			int in = !strcmp(how[k].flags, "--chat-stdin ");
+			snprintf(cmd, sizeof cmd, "\"%s\" \"%s\" -n 4 -t 0 --ctx 64 %s%s%s%s > \"%s\" 2> \"%s\"", bin, path, how[k].flags,
+			         in ? "< \"" : "\"", in ? ip : big, "\"", op, ep);
+			int st = system(cmd);
+			char err[600] = {0}, outb[64] = {0};
+			FILE *fe = fopen(ep, "rb"), *fo = fopen(op, "rb");
+			if (fe) { size_t g = fread(err, 1, sizeof err - 1, fe); err[g] = 0; fclose(fe); }
+			size_t og = fo ? fread(outb, 1, sizeof outb - 1, fo) : 0;
+			if (fo) fclose(fo);
+			ck(st != 0 && strstr(err, "over the context of 64") != NULL && og == 0, how[k].what);
+			if (st == 0 || !strstr(err, "over the context")) printf("    status %d, said: %.200s\n", st, err);
+		}
+		snprintf(cmd, sizeof cmd, "\"%s\" \"%s\" -n 4 -t 0 --ctx 64 \"the box\" > \"%s\" 2> \"%s\"", bin, path, op, ep);
+		int st = system(cmd);
+		FILE *fo = fopen(op, "rb");
+		char outb[64] = {0};
+		size_t og = fo ? fread(outb, 1, sizeof outb - 1, fo) : 0;
+		if (fo) fclose(fo);
+		ck(st == 0 && og > 0, "one that fits still gets its reply");
+		remove(ep); remove(op); remove(ip);
+	} else printf("  (HAKM_BIN unset: hakm by itself not run)\n");
 
 	hakm_session_close(s); hakm_session_close(t); hakm_session_close(u);
 	struct stat st;
