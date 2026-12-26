@@ -161,7 +161,7 @@ static void run_oneshot(hakm_session *s, sampler *sp,
 }
 
 #ifndef HAKM_VERSION
-#define HAKM_VERSION "0.0.18"
+#define HAKM_VERSION "0.0.19"
 #endif
 
 /* the x86-64-v3 builds check first, and say so on an older CPU rather than

@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.18-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.18"/></a>
+  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.19-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.18"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/deps-libc%20%2B%20libm%20%2B%20pthread-ece7da?style=flat-square&labelColor=14130f" alt="deps"/>
   <img src="https://img.shields.io/badge/runtime-no%20llama.cpp%20%C2%B7%20no%20ollama-ece7da?style=flat-square&labelColor=14130f" alt="no llama.cpp / no ollama"/>
@@ -261,8 +261,11 @@ blending them, and every number above is warm, same file, same machine.
 
 ## Change Log
 
-### Latest: engine v0.0.18 (and v0.0.17 back to v0.0.10)
+### Latest: engine v0.0.19 (and v0.0.18 back to v0.0.10)
 
+- **hakm.exe is back**: v0.0.18's Windows build stopped in a test and its
+  release has no Windows hakm, so `install.ps1` had nothing to fetch.
+  v0.0.19 is v0.0.18 with that test fixed, and the Windows hakm again.
 - **Qwen models read text as they learned it**: Qwen2.5, Qwen3 and Qwen3.5
   cut text by their own rule, as Hugging Face does (a newline, four spaces
   and `return x` are four tokens, not six), compose an accent typed as a

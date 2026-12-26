@@ -2,6 +2,11 @@
 
 All notable changes to the hako engine (`hakm`).
 
+## [v0.0.19] - 2026-12-26
+
+### fixed
+- **hakm.exe is back**: v0.0.18's Windows build stopped in `make test`, so its release has no Windows hakm and `install.ps1` found nothing to fetch. `test_serve`'s new part runs hakm through `system()`, which on Windows is cmd.exe, and cmd drops the first and the last quote of a line that holds more than two. there the line now goes in a pair of its own and the program's path takes backslashes, and a reply that does not come says what hakm said. what hakm runs is v0.0.18's, but for its version
+
 ## [v0.0.18] - 2026-12-25
 
 ### fixed

@@ -29,6 +29,20 @@
 #define setenv(k, v, o) plat_setenv(k, v)
 #endif
 
+/* system() on a line of quoted words. On Windows cmd.exe runs it, and a line
+   with more than two quotes loses its first and its last: v0.0.18's Windows
+   build failed here and shipped no hakm.exe. There the line goes in a pair of
+   its own, and the program's path takes backslashes, cmd's own */
+static int run_line(const char *line) {
+#ifdef _WIN32
+	static char w[4100];
+	snprintf(w, sizeof w, "\"%s\"", line);
+	return system(w);
+#else
+	return system(line);
+#endif
+}
+
 /* every file goes in one dir of its own: the model, the streams, the disk cache */
 static char home[512];
 static FILE *scratch(void) {
@@ -614,7 +628,11 @@ int main(void) {
 	   first turns ── */
 	const char *bin = getenv("HAKM_BIN");
 	if (bin && *bin) {
-		char big[600], cmd[2600], ep[600], op[600], ip[600];
+		char binp[600], big[600], cmd[4096], ep[600], op[600], ip[600];
+		snprintf(binp, sizeof binp, "%s", bin);
+#ifdef _WIN32
+		for (char *c = binp; *c; c++) if (*c == '/') *c = '\\';
+#endif
 		memset(big, 0, sizeof big);
 		for (int i = 0; i < 560; i += 2) memcpy(big + i, "x ", 2);   /* some 280 tokens, a context of 64 */
 		snprintf(ep, sizeof ep, "%s/cli.err", home); snprintf(op, sizeof op, "%s/cli.out", home); snprintf(ip, sizeof ip, "%s/cli.in", home);
@@ -628,9 +646,9 @@ int main(void) {
 		};
 		for (size_t k = 0; k < sizeof how / sizeof how[0]; k++) {
 			int in = !strcmp(how[k].flags, "--chat-stdin ");
-			snprintf(cmd, sizeof cmd, "\"%s\" \"%s\" -n 4 -t 0 --ctx 64 %s%s%s%s > \"%s\" 2> \"%s\"", bin, path, how[k].flags,
+			snprintf(cmd, sizeof cmd, "\"%s\" \"%s\" -n 4 -t 0 --ctx 64 %s%s%s%s > \"%s\" 2> \"%s\"", binp, path, how[k].flags,
 			         in ? "< \"" : "\"", in ? ip : big, "\"", op, ep);
-			int st = system(cmd);
+			int st = run_line(cmd);
 			char err[600] = {0}, outb[64] = {0};
 			FILE *fe = fopen(ep, "rb"), *fo = fopen(op, "rb");
 			if (fe) { size_t g = fread(err, 1, sizeof err - 1, fe); err[g] = 0; fclose(fe); }
@@ -639,13 +657,19 @@ int main(void) {
 			ck(st != 0 && strstr(err, "over the context of 64") != NULL && og == 0, how[k].what);
 			if (st == 0 || !strstr(err, "over the context")) printf("    status %d, said: %.200s\n", st, err);
 		}
-		snprintf(cmd, sizeof cmd, "\"%s\" \"%s\" -n 4 -t 0 --ctx 64 \"the box\" > \"%s\" 2> \"%s\"", bin, path, op, ep);
-		int st = system(cmd);
+		snprintf(cmd, sizeof cmd, "\"%s\" \"%s\" -n 4 -t 0 --ctx 64 \"the box\" > \"%s\" 2> \"%s\"", binp, path, op, ep);
+		int st = run_line(cmd);
 		FILE *fo = fopen(op, "rb");
 		char outb[64] = {0};
 		size_t og = fo ? fread(outb, 1, sizeof outb - 1, fo) : 0;
 		if (fo) fclose(fo);
 		ck(st == 0 && og > 0, "one that fits still gets its reply");
+		if (st != 0 || og == 0) {
+			char err[600] = {0};
+			FILE *fe = fopen(ep, "rb");
+			if (fe) { size_t g = fread(err, 1, sizeof err - 1, fe); err[g] = 0; fclose(fe); }
+			printf("    status %d, said: %.200s\n", st, err);
+		}
 		remove(ep); remove(op); remove(ip);
 	} else printf("  (HAKM_BIN unset: hakm by itself not run)\n");
 
