@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.19-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.18"/></a>
+  <a href="https://github.com/mithraeums/hako/releases"><img src="https://img.shields.io/badge/version-v0.0.19-ece7da?style=flat-square&labelColor=14130f" alt="v0.0.19"/></a>
   <img src="https://img.shields.io/badge/license-GPL--3.0-ece7da?style=flat-square&labelColor=14130f" alt="GPL-3.0"/>
   <img src="https://img.shields.io/badge/deps-libc%20%2B%20libm%20%2B%20pthread-ece7da?style=flat-square&labelColor=14130f" alt="deps"/>
   <img src="https://img.shields.io/badge/runtime-no%20llama.cpp%20%C2%B7%20no%20ollama-ece7da?style=flat-square&labelColor=14130f" alt="no llama.cpp / no ollama"/>
@@ -339,10 +339,11 @@ Earlier versions, and the full detail: [CHANGELOG.md](CHANGELOG.md).
 
 ## Known gaps
 
-- **Tokenizer pretokenizer is simplified** (whitespace-delimited; merges, symbols and special
-  tokens are correct), so runs of spaces (indentation), digits and punctuation can split
-  differently from the reference. A Qwen3.5 model's tags in text come out as their ids, as
-  the reference gives them; other models' as pieces.
+- **A llama-arch model's text is cut at spaces alone** (merges, symbols and special tokens are
+  correct), so runs of spaces (indentation), digits and punctuation can split differently from
+  its reference. Qwen2.5, Qwen3 and Qwen3.5 text is cut and composed as Hugging Face does it.
+- **A tag in text** (`<tool_call>`, `<think>`) comes out as its id on Qwen3.5, as the reference
+  gives it, and as pieces on Qwen2.5 and Qwen3.
 
 <p align="center"><sub><b>—— VIII ——</b></sub></p>
 
